@@ -10,7 +10,6 @@ import logging
 import os
 import queue
 import selectors
-import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Pipe constants and TimeoutExpired only; isolate launches workers.  # nosec B404
 import threading
 import time
@@ -43,6 +42,10 @@ _EOF_GRACE_SECONDS = 2.0
 # Worker output kept for errors raised before the worker reports anything itself.
 _STDERR_TAIL_LINES = 20
 _STREAM_CHUNK_ENCODING = "utf-8"
+# Worker side of the protocol, importable in every worker; run as a script, the generic command worker.
+WORKER_MODULE = Path(__file__).with_name("physicalai_worker.py")
+# Devices that leave a masked worker every GPU the caller exposes.
+_ALL_VISIBLE_DEVICES = frozenset({"auto", "cuda", "gpu"})
 
 
 class WorkerProtocolError(RuntimeError):
@@ -153,12 +156,15 @@ def run_worker(
     expected_version: str | Version | None = None,
     worker: Path | Traversable | None = None,
     extra_env: Mapping[str, str] | None = None,
+    mask_device: bool = False,
 ) -> Run:
     """Run a framework worker with JSON-lines progress and cancellation.
 
     The framework's stdout and stderr are drained into the host logger. Worker
     events are tagged on stderr so the runner can use Runtime's portable process
-    API without requiring an inherited file descriptor.
+    API without requiring an inherited file descriptor. Worker scripts can import
+    the standard-library ``physicalai_worker`` module, which implements the worker
+    side of this protocol.
 
     A managed environment is prepared on demand; its exact locked package
     version is then required, and ``PHYSICALAI_WORKER_PROJECT`` tells the worker
@@ -171,10 +177,13 @@ def run_worker(
         hooks: Progress and cancellation hooks.
         accelerator: Accelerator profile of a managed environment.
         interpreter: User-managed interpreter that bypasses provisioning. Its worker keeps the
-            host environment, including ``PYTHONPATH``.
+            host environment, including ``PYTHONPATH``; a bare name is looked up on ``PATH``.
         expected_version: Exact package version the worker must report.
         worker: Worker script to run instead of ``env.worker``.
         extra_env: Additional environment variables for the worker.
+        mask_device: Expose only *device* to the worker: ``cuda:N`` selects the caller's N-th
+            visible GPU through ``CUDA_VISIBLE_DEVICES`` and the worker sees it as ``cuda``;
+            ``auto``, ``cuda`` and ``gpu`` keep every visible GPU.
 
     Returns:
         A :class:`Run` with the worker's native output and checkpoint paths.
@@ -190,28 +199,24 @@ def run_worker(
         raise NotImplementedError(msg)
 
     variables = dict(extra_env or {})
-    entrypoint = worker if worker is not None else env.worker
-    target: isolate.PreparedEnvironment | isolate.ExternalInterpreter
-    if interpreter is None:
-        prepared = prepare_environment(env, accelerator)
-        target = prepared.isolate
-        variables["PHYSICALAI_WORKER_PROJECT"] = str(prepared.project)
-        if expected_version is None:
-            expected_version = locked_version(env, prepared.project)
-    else:
-        # A user-managed interpreter keeps the host environment, including PYTHONPATH.
-        target = isolate.ExternalInterpreter(_find_interpreter(interpreter, variables))
+    if mask_device:
+        variables.update(visible_devices(device))
+        device = "cuda"
+    target, project = _target(env, accelerator, interpreter, variables)
+    if project is not None and expected_version is None:
+        expected_version = locked_version(env, project)
     expected = Version(str(expected_version)) if expected_version is not None else None
 
     def launch(child_env: Mapping[str, str]) -> isolate.Session:
         return isolate.start(
             target,
-            entrypoint=entrypoint,
+            entrypoint=worker if worker is not None else env.worker,
             args=arguments,
             env=child_env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            helpers=(WORKER_MODULE,),
         )
 
     return _run_process(
@@ -224,25 +229,147 @@ def run_worker(
     )
 
 
-def _find_interpreter(interpreter: str | Path, variables: Mapping[str, str]) -> str | Path:
-    """Look up a bare interpreter name on the worker's ``PATH``, as a shell would.
+def run_command(
+    env: WorkerEnv,
+    command: Sequence[str],
+    *,
+    device: str,
+    hooks: TrainHooks | None = None,
+    total: int | None = None,
+    progress_key: str | None = None,
+    **options: Any,  # ruff: ignore[any-type]  # Forwarded to run_worker.
+) -> Run:
+    """Run one native command in the worker environment over the engine protocol, with no worker script.
 
-    Isolate makes any other path absolute against the working directory.
+    ``python`` as the first argument runs the environment's interpreter, and a console script name
+    such as ``lerobot-train`` runs the environment's script. Every stdout line that is a JSON object
+    with an integer ``step`` (and *progress_key*, when given) is reported as progress, with its
+    other numeric fields as metrics; cancellation terminates the command and its subprocesses.
+
+    Args:
+        env: Worker environment; ``env.package`` is the version-checked framework.
+        command: Native command and arguments.
+        device: Device string exposed to the worker.
+        hooks: Progress and cancellation hooks.
+        total: Steps the command runs, reported with each progress event.
+        progress_key: Field a JSON log line needs to count as progress, such as ``loss``.
+        **options: Further :func:`run_worker` options, such as ``accelerator``, ``interpreter``,
+            ``extra_env`` and ``mask_device``.
 
     Returns:
-        The interpreter path found on ``PATH``, or ``interpreter`` unchanged if it has a directory.
+        A :class:`Run` without paths; the engine fills them in from its own output layout.
+    """
+    return run_worker(
+        env,
+        _command_arguments(command, total=total, progress_key=progress_key),
+        device=device,
+        hooks=hooks,
+        worker=WORKER_MODULE,
+        **options,
+    )
+
+
+def run_cli(
+    env: WorkerEnv,
+    command: Sequence[str],
+    *,
+    worker: Path | Traversable | None = None,
+    accelerator: str = "auto",
+    interpreter: str | Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> int:
+    """Run a native command, or a worker script, in the worker environment with inherited streams.
+
+    There is no host protocol: a worker script finds :func:`physicalai_worker.hosted` false, and
+    the exit status is the native one. ``python`` and console script names resolve as in
+    :func:`run_command`.
+
+    Args:
+        env: Worker environment.
+        command: Native command and arguments, or the arguments of *worker* when given.
+        worker: Worker script to run with *command* as its arguments.
+        accelerator: Accelerator profile of a managed environment.
+        interpreter: User-managed interpreter that bypasses provisioning.
+        extra_env: Additional environment variables.
+
+    Returns:
+        The exit status.
+    """
+    variables = {**os.environ, **(extra_env or {})}
+    variables.pop("PHYSICALAI_WORKER_PROTOCOL_FD", None)
+    target, _ = _target(env, accelerator, interpreter, variables)
+    arguments = list(command) if worker is not None else _command_arguments(command)
+    completed = isolate.run(
+        target,
+        worker if worker is not None else WORKER_MODULE,
+        arguments,
+        check=False,
+        env=variables,
+        helpers=(WORKER_MODULE,),
+    )
+    return completed.returncode
+
+
+def visible_devices(device: str) -> dict[str, str]:
+    """Return the ``CUDA_VISIBLE_DEVICES`` setting that exposes only *device* to a worker.
+
+    ``cuda:N`` is an index into the caller's visible GPUs: with ``CUDA_VISIBLE_DEVICES=2,3``,
+    ``cuda:1`` selects GPU 3.
+
+    Returns:
+        Environment overrides; empty for ``auto``, ``cuda`` and ``gpu``, which keep every visible GPU.
 
     Raises:
-        FileNotFoundError: If a bare name is not on the worker's ``PATH``.
+        ValueError: If *device* is not CUDA or its index is outside the caller's visible GPUs.
     """
-    name = os.fspath(interpreter)
-    if not name or os.sep in name:
-        return interpreter
-    found = shutil.which(name, path=variables.get("PATH", os.environ.get("PATH")))
-    if found is None:
-        msg = f"Interpreter {name!r} was not found on PATH."
-        raise FileNotFoundError(msg)
-    return found
+    normalized = device.strip().lower()
+    if normalized in _ALL_VISIBLE_DEVICES:
+        return {}
+    index = normalized.removeprefix("cuda:")
+    if not normalized.startswith("cuda:") or not index.isdigit():
+        msg = f"Device {device!r} is not a CUDA device; use cuda, cuda:N or auto."
+        raise ValueError(msg)
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return {"CUDA_VISIBLE_DEVICES": index}
+    visible = [entry.strip() for entry in mask.split(",") if entry.strip()]
+    if int(index) >= len(visible):
+        msg = f"{device} is outside CUDA_VISIBLE_DEVICES={mask!r}, which exposes {len(visible)} device(s)."
+        raise ValueError(msg)
+    return {"CUDA_VISIBLE_DEVICES": visible[int(index)]}
+
+
+def _target(
+    env: WorkerEnv,
+    accelerator: str,
+    interpreter: str | Path | None,
+    variables: dict[str, str],
+) -> tuple[isolate.PreparedEnvironment | isolate.ExternalInterpreter, Path | None]:
+    """Prepare the managed environment, or wrap a user-managed interpreter.
+
+    Returns:
+        What to launch, and the managed environment's project (``None`` for an interpreter).
+    """
+    if interpreter is not None:
+        # A user-managed interpreter keeps the host environment, including PYTHONPATH.
+        return isolate.ExternalInterpreter(interpreter), None
+    prepared = prepare_environment(env, accelerator)
+    variables["PHYSICALAI_WORKER_PROJECT"] = str(prepared.project)
+    return prepared.isolate, prepared.project
+
+
+def _command_arguments(
+    command: Sequence[str],
+    *,
+    total: int | None = None,
+    progress_key: str | None = None,
+) -> list[str]:
+    if not command or not all(isinstance(argument, str) for argument in command):
+        msg = "A native command must be a non-empty list of strings."
+        raise TypeError(msg)
+    options = [] if total is None else ["--total", str(total)]
+    options += [] if progress_key is None else ["--progress-key", progress_key]
+    return [*options, "--", *command]
 
 
 def _run_process(
@@ -577,4 +704,4 @@ def _normalize_name(value: str) -> str:
     return value.replace("_", "-").lower()
 
 
-__all__ = ["WorkerProtocolError", "run_worker"]
+__all__ = ["WORKER_MODULE", "WorkerProtocolError", "run_cli", "run_command", "run_worker", "visible_devices"]

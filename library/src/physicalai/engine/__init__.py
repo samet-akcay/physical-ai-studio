@@ -14,6 +14,7 @@ LeRobot, PyTorch, or Runtime inference adapters.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, overload
 
@@ -30,6 +31,7 @@ from physicalai.isolate import (
 from . import _registry
 from ._environment import (
     PreparedEnvironment,
+    cuda_device_count,
     interpreter_for,
     list_prepared,
     locked_version,
@@ -42,12 +44,11 @@ from ._environment import (
     supported_versions,
     to_isolate_environment,
 )
-from ._runner import run_worker
+from ._runner import WORKER_MODULE, run_cli, run_command, run_worker, visible_devices
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError, WorkerEnv
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
     from typing import Any
 
     from physicalai.inference.model import InferenceModel
@@ -88,6 +89,25 @@ class Engine(ABC):
     @abstractmethod
     def policies(cls) -> list[str]:
         """List policy identifiers this engine provides."""
+
+    @classmethod
+    def checkpoint_path(cls, source: Run | str | Path) -> Path:
+        """Resolve a run of this engine, or a path, to an existing checkpoint path.
+
+        Engines check the checkpoint's own files, such as a native ``config.json``, themselves.
+
+        Returns:
+            The absolute checkpoint path, with symbolic links resolved.
+
+        Raises:
+            ValueError: If the run belongs to another framework or has no checkpoint.
+        """
+        if isinstance(source, Run):
+            if source.framework != cls.framework or source.checkpoint is None:
+                msg = f"Export needs a {cls.framework} run with a checkpoint."
+                raise ValueError(msg)
+            source = source.checkpoint
+        return Path(source).expanduser().resolve(strict=True)
 
     @classmethod
     def environments(cls) -> tuple[WorkerEnv, ...]:
@@ -258,16 +278,31 @@ class TrainingEngine(Engine):
     """An engine that also trains through its framework's native recipe."""
 
     training_accelerators: ClassVar[tuple[str, ...]] = ()
+    native_cli: ClassVar[str | None] = None
+    """Console script that the default :meth:`cli` runs in the engine's environment, such as ``lerobot-train``."""
 
     @classmethod
-    @abstractmethod
     def cli(
         cls,
         argv: Sequence[str],
         *,
         interpreter: str | Path | None = None,
     ) -> int:
-        """Run the framework's native training CLI and return its exit code."""
+        """Run the framework's native training CLI and return its exit code.
+
+        By default, runs :attr:`native_cli` with *argv* in the engine's environment, with
+        inherited standard streams. Override it to check or translate the command line first.
+
+        Returns:
+            The native command's exit status.
+
+        Raises:
+            NotImplementedError: If the engine declares no :attr:`native_cli`.
+        """
+        if cls.native_cli is None:
+            msg = f"Engine {cls.framework!r} has no native training command line."
+            raise NotImplementedError(msg)
+        return run_cli(cls.environment(), [cls.native_cli, *argv], interpreter=interpreter)
 
     @classmethod
     @abstractmethod
@@ -290,6 +325,7 @@ class TrainingEngine(Engine):
 
 
 __all__ = [
+    "WORKER_MODULE",
     "BundledPatches",
     "BundledProject",
     "Capabilities",
@@ -306,6 +342,7 @@ __all__ = [
     "TrainingCancelledError",
     "TrainingEngine",
     "WorkerEnv",
+    "cuda_device_count",
     "interpreter_for",
     "list_prepared",
     "locked_version",
@@ -314,8 +351,11 @@ __all__ = [
     "prune",
     "prune_prepared",
     "resolve_accelerator",
+    "run_cli",
+    "run_command",
     "run_worker",
     "scripts_dir",
     "supported_versions",
     "to_isolate_environment",
+    "visible_devices",
 ]

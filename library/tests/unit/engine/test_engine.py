@@ -298,3 +298,43 @@ def test_capabilities_report_the_policys_own_environment_accelerators(tmp_path: 
         policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"tiny": _policy_env(tmp_path, "tiny", accelerators=("cu128",))}
 
     assert _PerPolicy.capabilities("tiny").training_accelerators == ("cpu", "cu128", "xpu")
+
+
+def test_checkpoint_path_resolves_runs_of_the_engine_and_paths(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "run" / "step-2"
+    checkpoint.mkdir(parents=True)
+
+    assert _FakeEngine.checkpoint_path(Run(framework="fake", output_dir=None, checkpoint=checkpoint)) == checkpoint
+    assert _FakeEngine.checkpoint_path(str(tmp_path / "run" / ".." / "run" / "step-2")) == checkpoint
+    with pytest.raises(ValueError, match="fake run with a checkpoint"):
+        _FakeEngine.checkpoint_path(Run(framework="other", output_dir=None, checkpoint=checkpoint))
+    with pytest.raises(ValueError, match="fake run with a checkpoint"):
+        _FakeEngine.checkpoint_path(Run(framework="fake", output_dir=None, checkpoint=None))
+    with pytest.raises(FileNotFoundError):
+        _FakeEngine.checkpoint_path(tmp_path / "missing")
+
+
+def test_training_engine_cli_defaults_to_the_native_console_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    import physicalai.engine as engine_module
+
+    env = WorkerEnv(framework="native", project=Path("env"), worker=Path("w.py"), distribution="d", package="p")
+    calls: list[tuple[object, ...]] = []
+
+    class _Native(TrainingEngine):  # Abstract; its class methods still run.
+        framework: ClassVar[str] = "native"
+        native_cli: ClassVar[str | None] = "native-train"
+
+    class _NoCommandLine(TrainingEngine):
+        framework: ClassVar[str] = "none"
+
+    _Native.env = env
+    def fake_run_cli(*args: object, **kwargs: object) -> int:
+        calls.append((*args, kwargs))
+        return 3
+
+    monkeypatch.setattr(engine_module, "run_cli", fake_run_cli)
+
+    assert _Native.cli(["--steps=2"], interpreter="python3") == 3
+    assert calls == [(env, ["native-train", "--steps=2"], {"interpreter": "python3"})]
+    with pytest.raises(NotImplementedError, match="no native training command line"):
+        _NoCommandLine.cli([])

@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # GPU probes use argv lists with shell disabled.  # nosec B404
-import tomllib
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
@@ -224,73 +223,29 @@ def to_isolate_environment(env: WorkerEnv, accelerator: str = "auto") -> isolate
     return isolate.Environment(source=env.source, profile=profile)
 
 
-def _lock_bytes(env: WorkerEnv, project: Path | None = None) -> bytes:
-    """Read a worker lock from a prepared project or from a bundled source.
+def locked_version(env: WorkerEnv, project: Path | None = None) -> Version:
+    """Read the exact worker package version from ``uv.lock``.
 
     Args:
         env: Worker environment.
-        project: Materialized project directory. Required for sources whose
-            lock exists only after materialization, such as Git projects.
-
-    Returns:
-        The raw ``uv.lock`` bytes.
-
-    Raises:
-        FileNotFoundError: If the project does not include a lock.
-        ValueError: If the source has no lock before preparation and no project was given, or a
-            bundled lock is a symbolic link.
-    """
-    if project is not None:
-        lock = project / "uv.lock"
-        if not lock.is_file():
-            msg = f"Worker project for {env.framework!r} does not include uv.lock."
-            raise FileNotFoundError(msg)
-        return lock.read_bytes()
-    source = env.source
-    if isinstance(source, isolate.BundledProject):
-        # A bundled project ships its lock, so it can be read before preparation.
-        lock = source.path.joinpath("uv.lock")
-        if isinstance(lock, Path) and lock.is_symlink():
-            msg = f"Bundled worker lock cannot be a symbolic link: {lock}."
-            raise ValueError(msg)
-        if not lock.is_file():
-            msg = f"Bundled worker project for {env.framework!r} does not include uv.lock."
-            raise FileNotFoundError(msg)
-        return lock.read_bytes()
-    msg = f"The {env.framework!r} {env.name!r} environment's lock is available only after preparation."
-    raise ValueError(msg)
-
-
-def locked_version(env: WorkerEnv, project: Path | None = None) -> Version:
-    """Read the exact worker package version from ``uv.lock``.
+        project: Materialized project directory. Required for sources whose lock exists only
+            after materialization, such as Git projects.
 
     Returns:
         The exact locked package version.
 
     Raises:
-        ValueError: If the lock is invalid or does not pin exactly one matching package.
+        ValueError: If the source has no lock before preparation, or the lock is invalid or does not
+            pin exactly one matching package.
     """
-    try:
-        lock = tomllib.loads(_lock_bytes(env, project).decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        msg = f"Worker lock for {env.framework!r} is not valid TOML."
-        raise ValueError(msg) from exc
-
-    package_name = _normalize_distribution_name(env.package)
-    versions = {
-        Version(package["version"])
-        for package in lock.get("package", [])
-        if isinstance(package, dict)
-        and isinstance(package.get("name"), str)
-        and _normalize_distribution_name(package["name"]) == package_name
-        and isinstance(package.get("version"), str)
-    }
-    if len(versions) != 1:
-        msg = (
-            f"Expected one locked version of {env.package!r} for {env.framework!r}, found {sorted(map(str, versions))}."
-        )
-        raise ValueError(msg)
-    return next(iter(versions))
+    if project is None:
+        source = env.source
+        if not isinstance(source, isolate.BundledProject):
+            msg = f"The {env.framework!r} {env.name!r} environment's lock is available only after preparation."
+            raise ValueError(msg)
+        # A bundled project ships its lock, so it can be read before preparation.
+        return Version(isolate.locked_version(source.path, env.package))
+    return Version(isolate.locked_version(project, env.package))
 
 
 def supported_versions(env: WorkerEnv) -> SpecifierSet | None:
@@ -352,28 +307,12 @@ def prepare_environment(env: WorkerEnv, accelerator: str = "auto", *, offline: b
     metadata = (env.framework, env.name, selected, env.key(), env.distribution)
     prepared = isolate.prepare(
         to_isolate_environment(env, selected),
-        provider=isolate.UvProvider(uv=_installed_uv()),
+        # isolate prefers the uv package's executable: Studio depends on a patched uv.
+        provider=isolate.UvProvider(),
         offline=offline,
         labels={_LABEL_PREFIX + label: value for label, value in zip(_LABELS, metadata, strict=True)},
     )
     return PreparedEnvironment(*metadata, isolate=prepared)
-
-
-def _installed_uv() -> str | None:
-    """Return the uv executable installed with this Python's ``uv`` package.
-
-    Studio depends on a patched uv, so prefer that binary over whatever ``uv`` comes first on
-    ``PATH``; this also works when the virtual environment is not activated.
-
-    Returns:
-        The uv path, or ``None`` to let isolate look it up on ``PATH``.
-    """
-    try:
-        from uv import find_uv_bin  # ruff: ignore[import-outside-top-level]  # Optional at import time.
-
-        return find_uv_bin()
-    except (ImportError, FileNotFoundError):
-        return None
 
 
 def list_prepared() -> list[PreparedEnvironment]:
@@ -460,6 +399,35 @@ def interpreter_for(
     return prepare(env, accelerator)
 
 
+def cuda_device_count() -> int:
+    """Count the CUDA GPUs a worker started now would see.
+
+    ``CUDA_VISIBLE_DEVICES`` decides when it is set; otherwise ``nvidia-smi -L`` lists the GPUs.
+    No CUDA library is loaded on the host.
+
+    Returns:
+        The number of visible GPUs; ``0`` when there are none or ``nvidia-smi`` is unavailable.
+    """
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is not None:
+        return len([entry for entry in mask.split(",") if entry.strip()])
+    executable = shutil.which("nvidia-smi")
+    if executable is None:
+        return 0
+    try:
+        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # nosec B603
+            [executable, "-L"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len(re.findall(r"^GPU\s+\d+\s*:", result.stdout, re.MULTILINE)) if result.returncode == 0 else 0
+
+
 def scripts_dir(interpreter: str | Path) -> Path:
     """Return the scripts directory adjacent to a Python interpreter.
 
@@ -496,6 +464,7 @@ def _normalize_distribution_name(name: str) -> str:
 
 __all__ = [
     "PreparedEnvironment",
+    "cuda_device_count",
     "interpreter_for",
     "list_prepared",
     "locked_version",

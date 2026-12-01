@@ -15,7 +15,16 @@ from typing import TYPE_CHECKING
 import pytest
 
 from physicalai import isolate
-from physicalai.engine import Run, TrainingCancelledError, WorkerEnv, run_worker
+from physicalai.engine import (
+    Run,
+    TrainingCancelledError,
+    WorkerEnv,
+    cuda_device_count,
+    run_cli,
+    run_command,
+    run_worker,
+    visible_devices,
+)
 from physicalai.engine import _environment, _runner
 
 if TYPE_CHECKING:
@@ -202,7 +211,7 @@ def test_worker_runner_finds_a_bare_interpreter_name_on_the_worker_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A bare name such as ``python3`` is found on the worker's PATH, not in the working directory."""
+    """A bare name such as ``python3`` is found on PATH, not in the working directory."""
     monkeypatch.syspath_prepend(str(tmp_path))
     env = _worker_env(
         tmp_path,
@@ -225,19 +234,23 @@ def test_worker_runner_finds_a_bare_interpreter_name_on_the_worker_path(
         return real_start(target, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(isolate, "start", track_start)
-    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]))
 
-    result = run_worker(env, [], device="cpu", interpreter="custom-python", extra_env={"PATH": path})
+    result = run_worker(env, [], device="cpu", interpreter="custom-python")
 
     assert result == Run(framework="demo", output_dir=None, checkpoint=None)
     assert started == [isolate.ExternalInterpreter(wrapper)]
 
 
-def test_worker_runner_rejects_a_bare_interpreter_name_missing_from_the_worker_path(tmp_path: Path) -> None:
+def test_worker_runner_rejects_a_bare_interpreter_name_missing_from_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     env = _worker_env(tmp_path, _protocol_writer())
+    monkeypatch.setenv("PATH", str(tmp_path))
 
-    with pytest.raises(FileNotFoundError, match="'custom-python' was not found on PATH"):
-        run_worker(env, [], device="cpu", interpreter="custom-python", extra_env={"PATH": str(tmp_path)})
+    with pytest.raises(FileNotFoundError, match="has no Python interpreter"):
+        run_worker(env, [], device="cpu", interpreter="custom-python")
 
 
 def test_worker_runner_delivers_cancellation_and_reports_last_step(
@@ -467,3 +480,128 @@ def test_interpreter_worker_runs_in_the_host_environment_with_worker_variables(
         "PHYSICALAI_WORKER_DEVICE": "xpu",
         "PHYSICALAI_WORKER_PROJECT": None,
     }
+
+
+def _serving_worker(tmp_path: Path, work: str) -> WorkerEnv:
+    """A worker script written against ``physicalai_worker``, with *work* as its work function's body."""
+    body = "\n".join(f"    {line}" for line in work.splitlines())
+    source = f"import sys\nimport physicalai_worker\n\ndef work():\n{body}\n\nraise SystemExit(physicalai_worker.serve(work))\n"
+    return _worker_env(tmp_path, source)
+
+
+_TRAINER = (
+    "import json, sys, time; "
+    "[print(json.dumps(r), flush=True) or time.sleep(float(sys.argv[1])) for r in "
+    "[{'event': 'start', 'step': 0}, {'step': 1, 'loss': 0.5, 'lr': None}, 'text', {'step': 2, 'loss': 0.25}]]"
+)
+
+
+@pytest.fixture
+def _any_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_runner, "supported_versions", lambda _env: None)
+
+
+@pytest.mark.usefixtures("_any_version")
+def test_physicalai_worker_reports_a_native_command_as_progress_and_result(tmp_path: Path) -> None:
+    """Worker scripts import ``physicalai_worker`` without it being installed or on PYTHONPATH."""
+    env = _serving_worker(
+        tmp_path,
+        f"physicalai_worker.run(['python', '-c', {_TRAINER!r}, '0'], total=2, is_progress=lambda r: 'loss' in r)\n"
+        "return {'output_dir': 'run', 'checkpoint': 'run/step-2'}",
+    )
+    hooks = _Hooks()
+
+    result = run_worker(env, [], device="cpu", hooks=hooks, interpreter=sys.executable)
+
+    assert result == Run(framework="demo", output_dir=Path("run"), checkpoint=Path("run/step-2"))
+    assert hooks.steps == [(1, 2, {"loss": 0.5}), (2, 2, {"loss": 0.25})]
+
+
+@pytest.mark.usefixtures("_any_version")
+def test_run_command_needs_no_worker_script(tmp_path: Path) -> None:
+    env = _worker_env(tmp_path, "raise SystemExit('the worker script is not used')\n")
+    hooks = _Hooks()
+
+    result = run_command(
+        env,
+        ["python", "-c", _TRAINER, "0"],
+        device="cpu",
+        hooks=hooks,
+        total=2,
+        progress_key="loss",
+        interpreter=sys.executable,
+    )
+
+    assert result == Run(framework="demo", output_dir=None, checkpoint=None)
+    assert hooks.steps == [(1, 2, {"loss": 0.5}), (2, 2, {"loss": 0.25})]
+
+
+@pytest.mark.usefixtures("_any_version")
+def test_run_command_reports_a_failed_command(tmp_path: Path) -> None:
+    env = _worker_env(tmp_path, "")
+
+    with pytest.raises(RuntimeError, match="CalledProcessError"):
+        run_command(env, ["python", "-c", "raise SystemExit(3)"], device="cpu", interpreter=sys.executable)
+    with pytest.raises(TypeError, match="non-empty list"):
+        run_command(env, [], device="cpu", interpreter=sys.executable)
+
+
+@pytest.mark.usefixtures("_any_version")
+def test_run_command_stops_a_native_command_on_cancellation(tmp_path: Path) -> None:
+    env = _worker_env(tmp_path, "")
+    hooks = _Hooks()
+    hooks.should_stop = lambda: bool(hooks.steps)  # type: ignore[method-assign]
+
+    with pytest.raises(TrainingCancelledError) as cancelled:
+        run_command(env, ["python", "-c", _TRAINER, "30"], device="cpu", hooks=hooks, interpreter=sys.executable)
+
+    assert cancelled.value.step == 0
+
+
+def test_run_cli_runs_native_commands_and_worker_scripts_without_the_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Command-line runs inherit the streams, return the native status, and leave ``hosted()`` false."""
+    env = _serving_worker(
+        tmp_path,
+        "print('hosted', physicalai_worker.hosted(), sys.argv[1:], flush=True)\n"
+        "physicalai_worker.progress(1, 2, {'loss': 0.5})\n"
+        "physicalai_worker.run(['python', '-c', 'raise SystemExit(4)'])",
+    )
+    monkeypatch.setenv("PHYSICALAI_WORKER_PROTOCOL_FD", "2")
+
+    assert run_cli(env, ["python", "-c", "print('native'); raise SystemExit(5)"], interpreter=sys.executable) == 5
+    assert run_cli(env, ["--flag"], worker=env.worker, interpreter=sys.executable) == 4
+    assert capfd.readouterr().out == "native\nhosted False ['--flag']\n"
+
+
+def test_visible_devices_index_the_callers_visible_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert visible_devices("cuda:1") == {"CUDA_VISIBLE_DEVICES": "1"}
+    assert visible_devices("auto") == {}
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 3")
+    assert visible_devices("cuda:1") == {"CUDA_VISIBLE_DEVICES": "3"}
+    assert cuda_device_count() == 2
+    with pytest.raises(ValueError, match="outside"):
+        visible_devices("cuda:2")
+    with pytest.raises(ValueError, match="not a CUDA device"):
+        visible_devices("xpu:0")
+
+
+def test_run_worker_masks_the_device_for_the_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env = _worker_env(tmp_path, "")
+    seen: list[tuple[str, Mapping[str, str]]] = []
+
+    def fake_run_process(_env: WorkerEnv, _launch: object, *, device: str, variables: Mapping[str, str], **_: object) -> Run:
+        seen.append((device, dict(variables)))
+        return Run(framework="demo", output_dir=None, checkpoint=None)
+
+    monkeypatch.setattr(_runner, "_run_process", fake_run_process)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+
+    run_worker(env, [], device="cuda:1", interpreter=sys.executable, mask_device=True)
+    run_worker(env, [], device="cuda:1", interpreter=sys.executable)
+
+    assert seen == [("cuda", {"CUDA_VISIBLE_DEVICES": "5"}), ("cuda:1", {})]
