@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "physicalai-rldx-policy-plugin"
+version = "0.1.0"
+description = "RLWRLD RLDX-1 / RLDX-1.1 training, Runtime inference, and OpenVINO export plugin for Physical AI"
+readme = "README.md"
+requires-python = ">=3.12, <3.15"
+license = "Apache-2.0"
+dependencies = [
+    "physicalai>=0.4.1.dev0,<0.5",
+    "numpy>=1.26",
+    "openvino>=2026.0",
+    "Pillow>=10.0",
+    "safetensors>=0.4.5",
+    "tokenizers>=0.20",
+]
+
+[project.optional-dependencies]
+train = [
+    "physicalai-train>=0.3.0",
+]
+tests = [
+    "pytest>=9.0.3",
+    "torch>=2.6",
+    "nncf>=2.16.0",
+]
+
+[project.entry-points."physicalai.engines"]
+rldx = "physicalai_rldx_policy_plugin.engine:RLDXEngine"
+
+[project.entry-points."physicalai.inference.adapters"]
+rldx = "physicalai_rldx_policy_plugin.inference:register"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/physicalai_rldx_policy_plugin"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/physicalai_rldx_policy_plugin/envs/export/pyproject.toml" = "physicalai_rldx_policy_plugin/envs/export/pyproject.toml"
+"src/physicalai_rldx_policy_plugin/envs/export/uv.lock" = "physicalai_rldx_policy_plugin/envs/export/uv.lock"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/README.md",
+    "/pyproject.toml",
+    "/src/physicalai_rldx_policy_plugin/**",
+]
+
+[tool.hatch.build.targets.sdist.force-include]
+"src/physicalai_rldx_policy_plugin/envs/export/pyproject.toml" = "physicalai_rldx_policy_plugin/envs/export/pyproject.toml"
+"src/physicalai_rldx_policy_plugin/envs/export/uv.lock" = "physicalai_rldx_policy_plugin/envs/export/uv.lock"
+
+[tool.uv.sources]
+physicalai = { git = "https://github.com/openvinotoolkit/physicalai.git", rev = "c2535de38a38950f4ad0f4b73178ba53429efa16" }
+physicalai-train = { path = "../../../library", editable = true }
+
+[tool.ruff]
+extend = "../../../pyproject.toml"
+src = ["src", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "D103",
+    "D104",
+    "S101",
+    "S108",
+    "S404",
+    "S603",
+    "SLF001",
+    "PLR2004",
+    "PLR0914",
+    "PLC2701",
+    "FBT001",
+    "INP001",
+]
+"src/physicalai_rldx_policy_plugin/_worker/*.py" = ["INP001", "PLC0415"]
+"src/physicalai_rldx_policy_plugin/_enablements/**/*.py" = [
+    "PLC0415",
+    "PLR0913",
+    "PLR0914",
+    "PLR0915",
+    "PLR0917",
+    "SLF001",
+]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+show_error_codes = true
+explicit_package_bases = true

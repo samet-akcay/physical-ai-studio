@@ -1,0 +1,23 @@
+[project]
+name = "physicalai-rldx-export-worker"
+version = "0.0.0"
+requires-python = "==3.10.*"
+dependencies = [
+    "rldx",
+    "openvino>=2026.0",
+    "nncf>=2.16.0",
+]
+
+[project.optional-dependencies]
+cpu = []
+
+[tool.uv]
+package = false
+# Upstream RLDX-1 declares flash-attn on Linux unconditionally; the CPU export worker
+# runs with RLDX_ATTN_IMPL=sdpa and must not require nvcc or CUDA kernels.
+override-dependencies = [
+    "flash-attn ; sys_platform == 'never'",
+]
+
+[tool.uv.sources]
+rldx = { git = "https://github.com/RLWRLD/RLDX-1.git", rev = "021f77618318b96eab3a7de2665a2e7813a1dfca" }
