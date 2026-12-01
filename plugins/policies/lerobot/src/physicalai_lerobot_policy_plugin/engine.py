@@ -7,9 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
-import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Executes the framework's installed native script with shell=False.  # nosec B404
 import tempfile
 from collections.abc import Mapping, Sequence
 from importlib import import_module, metadata, resources  # nosemgrep  # Python 3.10+ only.
@@ -23,11 +21,10 @@ from physicalai.engine import (
     TrainHooks,
     TrainingEngine,
     WorkerEnv,
-    interpreter_for,
     locked_version,
     resolve_accelerator,
+    run_cli,
     run_worker,
-    scripts_dir,
     supported_versions,
 )
 
@@ -42,8 +39,6 @@ _MAX_SETTING_DEPTH = 10
 _PLUGIN_DISTRIBUTION = "physicalai-lerobot-policy-plugin"
 _PLUGIN_ROOT = resources.files(__package__)
 _HUB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
-# Tells the worker script to run lerobot-train with inherited streams instead of the host protocol.
-_NATIVE_CLI_VARIABLE = "PHYSICALAI_LEROBOT_NATIVE_CLI"
 # LeRobot trains `reward_model` instead of `policy` when one is set; the worker also checks this.
 _REWARD_MODEL_UNSUPPORTED = "LeRobot reward-model training is not supported; set only `policy` options."
 
@@ -99,6 +94,7 @@ class LeRobotEngine(TrainingEngine):
         },
     )
     stock_export_formats: ClassVar[tuple[str, ...]] = ("native",)
+    native_cli: ClassVar[str | None] = "lerobot-train"
 
     def __init__(self, *, interpreter: str | Path | None = None) -> None:
         """Create a LeRobot engine with a managed or explicitly supplied interpreter."""
@@ -167,40 +163,24 @@ class LeRobotEngine(TrainingEngine):
             The native command's exit status.
 
         Raises:
-            RuntimeError: If the engine does not declare a worker environment.
             ValueError: If the command line sets a reward model or an unsupported policy, or the
                 native device has no matching worker extra.
         """
         if interpreter is not None:
             # A user-managed environment: run its LeRobot as given, without choosing a managed
             # environment (no Hub lookups) or checking the device against managed profiles.
-            python = Path(interpreter).expanduser()
-            script_name = "lerobot-train.exe" if os.name == "nt" else "lerobot-train"
-            return subprocess.call(  # ruff: ignore[subprocess-without-shell-equals-true]  # Native CLI passthrough; arguments are never shell-evaluated.  # nosec B603
-                [str(scripts_dir(python) / script_name), *argv],
-                shell=False,
-            )
-        if cls.env is None:
-            msg = "LeRobotEngine requires a worker environment."
-            raise RuntimeError(msg)
+            return super().cli(argv, interpreter=interpreter)
         if any(argument.startswith("--reward_model.") for argument in argv):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
         policy_type = _policy_type_from_cli(argv)
         if policy_type is not None or not _asks_for_help(argv):
             require_supported_policy(policy_type)
         env = cls.environment_for_policy(policy_type)
-        requested_device = _device_from_cli(argv)
-        _, accelerator = _resolve_worker_device(requested_device, allowed=env.accelerators)
-        python = interpreter_for(env, accelerator=accelerator, interpreter=None)
+        _, accelerator = _resolve_worker_device(_device_from_cli(argv), allowed=env.accelerators)
         # The host only reads the command line to choose an environment. The worker script checks
         # what LeRobot resolves (a config file's `policy.path`, repeated flags, a Hub revision)
-        # before training. `-P` keeps the plugin folder off the worker's sys.path.
-        with resources.as_file(env.worker) as worker:
-            return subprocess.call(  # ruff: ignore[subprocess-without-shell-equals-true]  # Native CLI passthrough; arguments are never shell-evaluated.  # nosec B603
-                [str(python), "-P", str(worker), *argv],
-                env={**os.environ, _NATIVE_CLI_VARIABLE: "1"},
-                shell=False,
-            )
+        # before training.
+        return run_cli(env, argv, worker=env.worker, accelerator=accelerator)
 
     @classmethod
     def run(

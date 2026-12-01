@@ -169,6 +169,10 @@ def test_native_worker_rejects_an_unsupported_resolved_model_before_training(
     error: str,
 ) -> None:
     """The worker re-checks what LeRobot will train after config validation."""
+    import importlib
+
+    # Workers import the protocol module by its top-level name; on the host it lives in physicalai.engine.
+    monkeypatch.setitem(sys.modules, "physicalai_worker", importlib.import_module("physicalai.engine.physicalai_worker"))
     from physicalai_lerobot_policy_plugin import _worker, policy_support
 
     assert _worker._SUPPORTED_POLICY_TYPES == policy_support.SUPPORTED_POLICY_TYPES
@@ -208,11 +212,13 @@ def test_lerobot_cli_checks_what_native_lerobot_resolves(
     if variable is not None and value is not None:
         monkeypatch.setenv(variable, value)
 
-    def fake_interpreter_for(env: WorkerEnv, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, accelerator, interpreter
-        return Path(sys.executable)
+    real_run_cli = lerobot_engine_module.run_cli
 
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
+    def run_cli_with_fake_lerobot(env: WorkerEnv, command: list[str], **kwargs: object) -> int:
+        # The managed path, but with this interpreter, which sees the fake LeRobot on PYTHONPATH.
+        return real_run_cli(env, command, **{**kwargs, "interpreter": sys.executable})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lerobot_engine_module, "run_cli", run_cli_with_fake_lerobot)
 
     assert LeRobotEngine.cli(["--policy.type=act", "--policy.device=cpu"]) == exit_code
     assert output_dir.exists() is (exit_code == 0)

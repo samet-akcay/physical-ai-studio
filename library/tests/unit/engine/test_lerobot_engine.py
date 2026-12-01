@@ -14,9 +14,23 @@ from packaging.version import Version
 
 pytest.importorskip("physicalai_lerobot_policy_plugin", reason="needs the lerobot extra: uv sync --extra lerobot")
 
+import physicalai.engine as engine_package
 from physicalai.engine import Engine, Run, TrainHooks, WorkerEnv
 from physicalai_lerobot_policy_plugin import engine as lerobot_engine_module
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine, settings_to_flags
+
+
+def _fake_run_cli(monkeypatch: pytest.MonkeyPatch, result: int = 0) -> list[tuple[WorkerEnv, list[str], dict[str, object]]]:
+    """Record ``run_cli`` calls instead of running the native command line."""
+    calls: list[tuple[WorkerEnv, list[str], dict[str, object]]] = []
+
+    def fake_run_cli(env: WorkerEnv, command: list[str], **kwargs: object) -> int:
+        calls.append((env, list(command), kwargs))
+        return result
+
+    monkeypatch.setattr(lerobot_engine_module, "run_cli", fake_run_cli)
+    monkeypatch.setattr(engine_package, "run_cli", fake_run_cli)
+    return calls
 
 
 def test_lerobot_engine_is_discovered_as_an_engine_subclass() -> None:
@@ -42,28 +56,14 @@ def test_lerobot_schema_and_policy_catalog_come_from_native_config_types() -> No
 def test_lerobot_cli_uses_native_device_for_worker_extra_and_passes_args_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The managed CLI runs lerobot-train through the worker script's native-CLI mode."""
-    calls: list[tuple[list[str], bool, str | None]] = []
-    prepared: list[str] = []
-
-    def fake_interpreter_for(env: object, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, interpreter
-        prepared.append(accelerator)
-        return Path("/env/bin/python")
-
-    def fake_call(command: list[str], *, env: dict[str, str], shell: bool) -> int:
-        calls.append((command, shell, env.get("PHYSICALAI_LEROBOT_NATIVE_CLI")))
-        return 2
-
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", fake_call)
+    """The managed CLI runs lerobot-train through the worker script, with inherited streams."""
+    calls = _fake_run_cli(monkeypatch, result=2)
 
     argv = ["--help", "--policy.device", "cuda", "--policy.type=act"]
     result = LeRobotEngine.cli(argv)
 
     assert result == 2
-    assert prepared == ["cuda"]
-    assert calls == [(["/env/bin/python", "-P", str(LeRobotEngine.env.worker), *argv], False, "1")]
+    assert calls == [(LeRobotEngine.env, argv, {"worker": LeRobotEngine.env.worker, "accelerator": "cuda"})]
 
 
 def test_lerobot_cli_auto_selects_worker_extra_when_device_is_unspecified(
@@ -76,17 +76,12 @@ def test_lerobot_cli_auto_selects_worker_extra_when_device_is_unspecified(
         assert "cuda" in allowed
         return "cuda"
 
-    def fake_interpreter_for(env: object, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, interpreter
-        assert accelerator == "cuda"
-        return Path("/env/bin/python")
-
     monkeypatch.setattr(lerobot_engine_module, "resolve_accelerator", fake_resolve)
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", lambda command, **_kwargs: 0)
+    calls = _fake_run_cli(monkeypatch)
 
     assert LeRobotEngine.cli(["--policy.type=act", "--steps=2"]) == 0
     assert selected == ["auto"]
+    assert calls[0][2]["accelerator"] == "cuda"
 
 
 def test_lerobot_cli_uses_native_config_device_to_select_worker_extra(
@@ -95,17 +90,10 @@ def test_lerobot_cli_uses_native_config_device_to_select_worker_extra(
 ) -> None:
     config = tmp_path / "train_config.json"
     config.write_text('{"policy":{"type":"act","device":"xpu"}}', encoding="utf-8")
-    prepared: list[str] = []
-    def fake_interpreter_for(env: object, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, interpreter
-        prepared.append(accelerator)
-        return Path("/env/bin/python")
-
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", lambda command, **_kwargs: 0)
+    calls = _fake_run_cli(monkeypatch)
 
     assert LeRobotEngine.cli(["--config_path", str(config)]) == 0
-    assert prepared == ["xpu"]
+    assert [kwargs["accelerator"] for _, _, kwargs in calls] == ["xpu"]
 
 
 def test_lerobot_cli_uses_policy_path_config_to_select_worker_extra(
@@ -115,18 +103,10 @@ def test_lerobot_cli_uses_policy_path_config_to_select_worker_extra(
     policy_path = tmp_path / "pretrained_model"
     policy_path.mkdir()
     (policy_path / "config.json").write_text('{"type":"act","device":"xpu"}', encoding="utf-8")
-    prepared: list[str] = []
-
-    def fake_interpreter_for(env: object, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, interpreter
-        prepared.append(accelerator)
-        return Path("/env/bin/python")
-
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", lambda command, **_kwargs: 0)
+    calls = _fake_run_cli(monkeypatch)
 
     assert LeRobotEngine.cli(["--policy.path", str(policy_path)]) == 0
-    assert prepared == ["xpu"]
+    assert [kwargs["accelerator"] for _, _, kwargs in calls] == ["xpu"]
 
 
 def test_lerobot_cli_native_flag_overrides_device_in_config_without_rewriting_argv(
@@ -135,25 +115,11 @@ def test_lerobot_cli_native_flag_overrides_device_in_config_without_rewriting_ar
 ) -> None:
     config = tmp_path / "train_config.json"
     config.write_text('{"policy":{"type":"act","device":"xpu"}}', encoding="utf-8")
-    prepared: list[str] = []
-    calls: list[list[str]] = []
-
-    def fake_interpreter_for(env: object, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del env, interpreter
-        prepared.append(accelerator)
-        return Path("/env/bin/python")
-
-    def fake_call(command: list[str], **_kwargs: object) -> int:
-        calls.append(command)
-        return 0
-
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", fake_call)
+    calls = _fake_run_cli(monkeypatch)
     argv = [f"--config_path={config}", "--policy.device=cuda"]
 
     assert LeRobotEngine.cli(argv) == 0
-    assert prepared == ["cuda"]
-    assert calls == [["/env/bin/python", "-P", str(LeRobotEngine.env.worker), *argv]]
+    assert calls == [(LeRobotEngine.env, argv, {"worker": LeRobotEngine.env.worker, "accelerator": "cuda"})]
 
 
 def test_lerobot_constructor_no_longer_accepts_worker_accelerator() -> None:
@@ -394,13 +360,11 @@ def _capture_cli_environment(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Run ``LeRobotEngine.cli`` without a worker and record which environment it selects."""
     selected: list[str] = []
 
-    def fake_interpreter_for(env: WorkerEnv, *, accelerator: str, interpreter: str | Path | None) -> Path:
-        del accelerator, interpreter
+    def fake_run_cli(env: WorkerEnv, *_args: object, **_kwargs: object) -> int:
         selected.append(env.name)
-        return Path("/env/bin/python")
+        return 0
 
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", fake_interpreter_for)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", lambda command, **_kwargs: 0)
+    monkeypatch.setattr(lerobot_engine_module, "run_cli", fake_run_cli)
     return selected
 
 
@@ -524,24 +488,17 @@ def test_lerobot_cli_with_an_interpreter_skips_managed_environment_checks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A user-managed interpreter bypasses environment selection, Hub lookups, and device checks."""
-    calls: list[list[str]] = []
 
     def unexpected(*_args: object, **_kwargs: object) -> None:
         pytest.fail("A user-managed interpreter must not resolve managed environments.")
 
-    def fake_call(command: list[str], *, shell: bool) -> int:
-        assert not shell
-        calls.append(command)
-        return 0
-
     monkeypatch.setattr(lerobot_engine_module, "_hub_policy_type", unexpected)
     monkeypatch.setattr(lerobot_engine_module, "_resolve_worker_device", unexpected)
-    monkeypatch.setattr(lerobot_engine_module, "interpreter_for", unexpected)
-    monkeypatch.setattr(lerobot_engine_module.subprocess, "call", fake_call)
+    calls = _fake_run_cli(monkeypatch)
 
     argv = ["--policy.path=lerobot/smolvla_base", "--policy.device=mps"]
     assert LeRobotEngine.cli(argv, interpreter="/opt/lerobot/bin/python") == 0
-    assert calls == [["/opt/lerobot/bin/lerobot-train", *argv]]
+    assert calls == [(LeRobotEngine.env, ["lerobot-train", *argv], {"interpreter": "/opt/lerobot/bin/python"})]
 
 
 @pytest.mark.parametrize(
