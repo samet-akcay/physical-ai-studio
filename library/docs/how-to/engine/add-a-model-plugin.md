@@ -124,6 +124,12 @@ worker's messages.
 Inference must work on a host without `physicalai-train`, so keep environment declarations for inference in a
 module that does not import `physicalai.engine`.
 
+### Regression case
+
+In-repo plugins add one entry to `CASES` in `library/tests/regression/test_plugin.py`: native settings,
+the native reference policy, the Runtime input mapping, and the weights file. Record its golden with
+`--update-golden`; see `library/tests/regression/README.md`.
+
 ## Customization hooks
 
 | Need                                                   | Hook                                                                                                                                                     |

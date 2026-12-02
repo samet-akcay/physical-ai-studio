@@ -13,8 +13,8 @@ Workflow:
     2. Validate/test the trained policy
 
 Note:
-    LeRobot policies do not support export functionality.
-    For export tests, see test_first_party_e2e.py.
+    Torch export of these policies (Runtime parity with the native policy) is
+    covered by ``tests/regression/test_first_party.py``.
 
 Tested Policies:
     Core (always run):

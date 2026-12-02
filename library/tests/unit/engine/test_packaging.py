@@ -19,7 +19,8 @@ def _checkpoint(root: Path) -> Path:
     return root
 
 
-def test_staged_package_appears_only_when_complete(tmp_path: Path) -> None:
+def test_staged_package_round_trip_copies_listed_files_and_refuses_links(tmp_path: Path) -> None:
+    """A package appears only once complete, holds only allowlisted regular files, and a failure leaves nothing."""
     checkpoint = _checkpoint(tmp_path / "checkpoint")
     output = tmp_path / "exports" / "package"
 
@@ -35,15 +36,12 @@ def test_staged_package_appears_only_when_complete(tmp_path: Path) -> None:
     ]
     assert [path.name for path in output.parent.iterdir()] == ["package"]
 
-
-def test_staged_package_leaves_nothing_after_a_failure(tmp_path: Path) -> None:
-    output = tmp_path / "package"
-
-    with pytest.raises(RuntimeError, match="boom"), staged_package(output) as package:
-        (package / "manifest.json").write_text("{}", encoding="utf-8")
-        raise RuntimeError("boom")
-
-    assert list(tmp_path.iterdir()) == []
+    (checkpoint / "linked.json").symlink_to(checkpoint / "config.json")
+    refused = tmp_path / "exports" / "refused"
+    with pytest.raises(ValueError, match="symbolic link"), staged_package(refused, sources=(checkpoint,)) as package:
+        copy_files(checkpoint, package / "model")
+    assert sorted(path.name for path in output.parent.iterdir()) == ["package"]
+    assert copy_files(checkpoint, tmp_path / "out", ("*.safetensors",)) == ["model.safetensors"]
 
 
 def test_staged_package_rejects_existing_and_nested_outputs(tmp_path: Path) -> None:
@@ -53,12 +51,3 @@ def test_staged_package_rejects_existing_and_nested_outputs(tmp_path: Path) -> N
         pass
     with pytest.raises(ValueError, match="contain one another"), staged_package(checkpoint / "export", sources=(checkpoint,)):
         pass
-
-
-def test_copy_files_rejects_symbolic_links(tmp_path: Path) -> None:
-    checkpoint = _checkpoint(tmp_path / "checkpoint")
-    (checkpoint / "linked.json").symlink_to(checkpoint / "config.json")
-
-    with pytest.raises(ValueError, match="symbolic link"):
-        copy_files(checkpoint, tmp_path / "out")
-    assert copy_files(checkpoint, tmp_path / "out", ("*.safetensors",)) == ["model.safetensors"]
