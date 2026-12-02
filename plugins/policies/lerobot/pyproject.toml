@@ -49,7 +49,7 @@ include = [
 "src/physicalai_lerobot_policy_plugin/env/uv.lock" = "src/physicalai_lerobot_policy_plugin/env/uv.lock"
 
 [tool.uv.sources]
-# shortcut: the user's Runtime fork (feat/plugin-sdk: isolate helper modules and terminal hand-over);
+# shortcut: the user's Runtime fork (feat/isolate-helper-modules: isolate helper modules and terminal hand-over);
 # move to an openvinotoolkit/physicalai rev before merging.
 physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "3ef9dc7a5eeacb91918867c594782e0f5475c708" }
 # Keep the optional train extra on this checkout's Runtime source.
