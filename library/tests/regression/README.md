@@ -18,8 +18,7 @@ uv run pytest tests/regression -m "regression and integration"
 - `test_first_party.py`: each first-party policy (Physical AI's own ACT, and the LeRobot wrapper
   family in `physicalai.policies.lerobot`) trains a few seeded steps with `Trainer`, then every
   installed export backend the policy supports must reproduce the native policy's actions in
-  Runtime. A case with a known export bug (`export_bug`) still records its goldens, and fails once
-  Runtime matches, so the marker is removed with the fix.
+  Runtime.
 - `test_plugin.py`: each `(engine, policy)` case trains through `Engine.run` and
   `physicalai train <engine>` (same weights), exports, and loads with `Engine.load`; Runtime
   actions must equal the native policy's across a reset. A second run is cancelled after two steps

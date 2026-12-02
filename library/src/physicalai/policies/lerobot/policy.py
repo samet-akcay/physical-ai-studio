@@ -850,13 +850,12 @@ class LeRobotPolicy(ExportablePolicyMixin, LeRobotFromConfig, Policy):
         input_features = {k: f for k, f in features.items() if f.type != FeatureType.ACTION}
         output_features = {k: f for k, f in features.items() if f.type == FeatureType.ACTION}
 
-        # Get dataset statistics if not provided
-        stats = self._dataset_stats
-        if stats is None:
-            stats = lerobot_dataset.meta.stats
+        # Get dataset statistics if not provided; keep them so checkpoints and exports carry them.
+        if self._dataset_stats is None:
+            self._dataset_stats = cast("dict[str, dict[str, torch.Tensor]]", lerobot_dataset.meta.stats)
 
         # Initialize policy now
-        self._initialize_policy(input_features, output_features, self._provided_config, stats)
+        self._initialize_policy(input_features, output_features, self._provided_config, self._dataset_stats)
 
     def configure_optimizers(self) -> torch.optim.Optimizer:
         """Configure optimizer for Lightning.
@@ -948,15 +947,19 @@ class LeRobotPolicy(ExportablePolicyMixin, LeRobotFromConfig, Policy):
 
         Handles both training and inference modes:
         - Training: Returns (loss, loss_dict) for backpropagation
-        - Inference: Returns denormalized actions for prediction/export
+        - Inference: Returns the denormalized action chunk, as Runtime expects from exported packages
 
         Args:
             batch: Input batch (Observation or LeRobot dict).
 
         Returns:
             - Training mode: Tuple of (loss, loss_dict or None)
-            - Inference mode: Action tensor
+            - Inference mode: Action chunk tensor
         """
+        if not self.training:
+            # Stateless, like first-party policies: Runtime queues the chunk itself.
+            return self.predict_action_chunk(batch)
+
         # Convert to LeRobot format if needed
         batch_dict = FormatConverter.to_lerobot_dict(batch) if isinstance(batch, Observation) else batch
 
@@ -964,18 +967,12 @@ class LeRobotPolicy(ExportablePolicyMixin, LeRobotFromConfig, Policy):
         # This is required for policies like Groot that expect padded actions
         batch_dict = self._preprocessor(batch_dict)
 
-        if self.training:
-            # Training mode: compute loss
-            output = self.lerobot_policy(batch_dict)
+        output = self.lerobot_policy(batch_dict)
 
-            # Handle different return formats (some policies return tuple, some just loss)
-            if isinstance(output, tuple):
-                return output
-            return output, None
-
-        # Inference mode: predict actions and denormalize
-        action = self.lerobot_policy.select_action(batch_dict)
-        return self._postprocessor(action)
+        # Handle different return formats (some policies return tuple, some just loss)
+        if isinstance(output, tuple):
+            return output
+        return output, None
 
     def predict_action_chunk(self, batch: Observation | dict[str, torch.Tensor]) -> torch.Tensor:
         """Predict full action chunk using the wrapped LeRobot policy.

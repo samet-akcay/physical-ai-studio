@@ -97,8 +97,6 @@ class Case:
     build: Callable[[], Policy]
     runtime_input: Callable[[dict[str, np.ndarray]], dict[str, Any]] = field(default=lambda frame: _runtime_input(frame))
     delta_timestamps: dict[str, list[float]] | None = None
-    # A known bug that makes Runtime differ from the native policy; the test fails once it is fixed.
-    export_bug: str | None = None
     losses: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
     actions: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
 
@@ -109,7 +107,6 @@ CASES = {
         _lerobot_act,
         runtime_input=_observation_input,
         delta_timestamps={"action": [step / 10 for step in range(4)]},  # The chunk, at the dataset's 10 fps.
-        export_bug="the LeRobot wrapper's torch package returns normalized actions",
     ),
 }
 
@@ -210,14 +207,7 @@ def test_exported_package_matches_native_policy(
         native = np.stack([policy.predict_action_chunk(_observation(frame))[0].numpy() for frame in frames])
     # Parity only catches input-handling bugs if the frames lead to clearly different actions.
     assert np.ptp(native, axis=0).max() > 100 * PARITY["atol"]
-    try:
-        _check_parity(policy, model, frames, native, spec.runtime_input)
-    except AssertionError:
-        if spec.export_bug is None:
-            raise
-    else:
-        if spec.export_bug is not None:
-            pytest.fail(f"{name} now matches through Runtime; remove its export_bug ({spec.export_bug}).")
+    _check_parity(policy, model, frames, native, spec.runtime_input)
 
     case.close("actions", native, **spec.actions)
     case.equal(f"{backend}.manifest", json.loads((package / "manifest.json").read_text(encoding="utf-8")))
