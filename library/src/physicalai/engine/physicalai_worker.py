@@ -22,13 +22,18 @@ Launched by :func:`~physicalai.engine.run_cli` instead, the same script runs wit
 no host protocol: :func:`hosted` is false, :func:`progress` does nothing, and :func:`serve` returns the
 native exit status.
 
-Run as a script, the module is the generic command worker: ``physicalai_worker.py [--total N]
-[--progress-key KEY] -- COMMAND...`` runs one native command through :func:`run`.
+Run as a script, ``physicalai_worker.py COMMAND...`` runs one native command through :func:`run`;
+:func:`~physicalai.engine.run_cli` uses it for native command lines.
+
+A script that starts itself again, for example once per GPU under ``torchrun``, imports this
+module only in the process isolate started: processes started with a fresh interpreter do not
+see helper modules. Pass ``PYTHONPATH=os.path.dirname(physicalai_worker.__file__)`` to them if
+they need it, and note that they inherit ``PHYSICALAI_WORKER_PROTOCOL_FD``, so :func:`hosted`
+is true in them too; report progress from one process only.
 """
 
 from __future__ import annotations
 
-import argparse
 import importlib.metadata
 import json
 import math
@@ -186,7 +191,8 @@ def run(
         if returncode:
             raise subprocess.CalledProcessError(returncode, argv)
         return
-    process = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True, **popen)  # ruff: ignore[subprocess-without-shell-equals-true]  # nosec B603
+    # A stray non-UTF-8 byte in a log line must not fail the run.
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True, errors="replace", **popen)  # ruff: ignore[subprocess-without-shell-equals-true]  # nosec B603
     _processes.append(process)
     if cancelled.is_set():
         process.terminate()
@@ -239,16 +245,11 @@ def _json(line: str) -> Any:  # ruff: ignore[any-type]  # Any JSON value.
         return None
 
 
-def _main(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="physicalai_worker")
-    parser.add_argument("--total", type=int, help="steps the command runs, for progress")
-    parser.add_argument("--progress-key", help="report only JSON log lines with this field")
-    parser.add_argument("command", nargs="+", help="native command, after --")
-    options = parser.parse_args(argv)
-    key = options.progress_key
-    return serve(
-        lambda: run(options.command, total=options.total, is_progress=None if key is None else lambda r: key in r),
-    )
+def _main(command: Sequence[str]) -> int:
+    if not command:
+        print("usage: physicalai_worker.py COMMAND [ARGUMENT...]", file=sys.stderr)  # ruff: ignore[print]
+        return 2
+    return serve(lambda: run(command))
 
 
 if __name__ == "__main__":

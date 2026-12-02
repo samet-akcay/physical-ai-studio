@@ -399,35 +399,6 @@ def interpreter_for(
     return prepare(env, accelerator)
 
 
-def cuda_device_count() -> int:
-    """Count the CUDA GPUs a worker started now would see.
-
-    ``CUDA_VISIBLE_DEVICES`` decides when it is set; otherwise ``nvidia-smi -L`` lists the GPUs.
-    No CUDA library is loaded on the host.
-
-    Returns:
-        The number of visible GPUs; ``0`` when there are none or ``nvidia-smi`` is unavailable.
-    """
-    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if mask is not None:
-        return len([entry for entry in mask.split(",") if entry.strip()])
-    executable = shutil.which("nvidia-smi")
-    if executable is None:
-        return 0
-    try:
-        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # nosec B603
-            [executable, "-L"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            shell=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return 0
-    return len(re.findall(r"^GPU\s+\d+\s*:", result.stdout, re.MULTILINE)) if result.returncode == 0 else 0
-
-
 def scripts_dir(interpreter: str | Path) -> Path:
     """Return the scripts directory adjacent to a Python interpreter.
 
@@ -464,7 +435,6 @@ def _normalize_distribution_name(name: str) -> str:
 
 __all__ = [
     "PreparedEnvironment",
-    "cuda_device_count",
     "interpreter_for",
     "list_prepared",
     "locked_version",

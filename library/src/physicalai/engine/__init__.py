@@ -31,7 +31,6 @@ from physicalai.isolate import (
 from . import _registry
 from ._environment import (
     PreparedEnvironment,
-    cuda_device_count,
     interpreter_for,
     list_prepared,
     locked_version,
@@ -44,7 +43,7 @@ from ._environment import (
     supported_versions,
     to_isolate_environment,
 )
-from ._runner import WORKER_MODULE, run_cli, run_command, run_worker, visible_devices
+from ._runner import WORKER_MODULE, run_cli, run_worker, visible_devices
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError, WorkerEnv
 
 if TYPE_CHECKING:
@@ -342,7 +341,6 @@ __all__ = [
     "TrainingCancelledError",
     "TrainingEngine",
     "WorkerEnv",
-    "cuda_device_count",
     "interpreter_for",
     "list_prepared",
     "locked_version",
@@ -352,7 +350,6 @@ __all__ = [
     "prune_prepared",
     "resolve_accelerator",
     "run_cli",
-    "run_command",
     "run_worker",
     "scripts_dir",
     "supported_versions",

@@ -9,24 +9,24 @@ concepts.
 
 ## Minimal pieces
 
-| Piece             | What the plugin writes                                                                                                               | Shared code it uses                                                                       |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| Locked env        | `env/pyproject.toml` and `uv.lock` pinning the framework, or a `GitProject` at a commit; one `WorkerEnv`                             | `physicalai.isolate` prepares and caches it; the engine checks the locked version         |
-| Training glue     | A `TrainingEngine` subclass: `policies()`, `config_schema()`, `run()` mapping Studio's settings to native commands, and `native_cli` | `run_command`, `run_cli`, device masking, progress and cancellation from JSON log lines   |
-| Packaging         | `export()`: which checkpoint files to copy and the manifest                                                                          | `Engine.checkpoint_path`, `staged_package`, `copy_files`                                  |
-| Inference handler | A `RuntimeAdapter`; when the framework cannot share Runtime's interpreter, a worker script with `load`/`predict`/`reset` handlers    | `IsolatedWorker` and `physicalai_inference_worker.serve` (pickle-free frames, life cycle) |
+| Piece             | What the plugin writes                                                                                                            | Shared code it uses                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Locked env        | `env/pyproject.toml` and `uv.lock` pinning the framework, or a `GitProject` at a commit; one `WorkerEnv`                          | `physicalai.isolate` prepares and caches it; the engine checks the locked version         |
+| Training glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`) and a worker script                          | `run_worker`, `run_cli`, `visible_devices`, `physicalai_worker`                           |
+| Packaging         | `export()`: which checkpoint files to copy and the manifest                                                                       | `Engine.checkpoint_path`, `staged_package`, `copy_files`                                  |
+| Inference handler | A `RuntimeAdapter`; when the framework cannot share Runtime's interpreter, a worker script with `load`/`predict`/`reset` handlers | `IsolatedWorker` and `physicalai_inference_worker.serve` (pickle-free frames, life cycle) |
 
 ### Locked environment
 
 ```python
 from importlib import resources
 
-from physicalai.engine import WORKER_MODULE, WorkerEnv
+from physicalai.engine import WorkerEnv
 
 ENV = WorkerEnv(
     framework="acme",
     project=resources.files(__package__) / "env",  # pyproject.toml + uv.lock
-    worker=WORKER_MODULE,  # the engine's command worker; or the plugin's own worker script
+    worker=resources.files(__package__) / "_worker.py",
     distribution="physicalai-acme-policy-plugin",
     package="acme",  # the framework distribution whose locked version the worker must report
     accelerators=("cuda",),
@@ -37,13 +37,31 @@ Ship `env/` in the wheel with `force-include`, as `plugins/policies/lerobot/pypr
 
 ### Training glue
 
-A framework with a command-line trainer needs no worker script. `run_command` runs one native command in the
-environment over the engine protocol: every stdout line that is a JSON object with an integer `step` (and the
-`progress_key`, when given) becomes progress, and cancellation terminates the command and its subprocesses.
-`python` and console script names resolve inside the environment.
+The worker script runs inside the locked environment and imports `physicalai_worker`, which the engine makes
+importable there; it handles the handshake, progress, cancellation and the result. `physicalai_worker.run()`
+runs a native command (`python` and console script names resolve inside the environment), reports its JSON
+log lines with an integer `step` as progress, and terminates it on cancellation:
 
 ```python
-from physicalai.engine import Run, TrainingEngine, run_command
+# acme_plugin/_worker.py
+import json
+import sys
+
+import physicalai_worker
+
+settings = json.loads(sys.argv[1])
+
+
+def train() -> dict:
+    physicalai_worker.run(["acme-train", *settings["flags"]], total=settings["steps"])
+    return {"output_dir": settings["output_dir"], "checkpoint": settings["output_dir"] + "/last"}
+
+
+raise SystemExit(physicalai_worker.serve(train))
+```
+
+```python
+from physicalai.engine import TrainingEngine, run_worker, visible_devices
 
 
 class AcmeEngine(TrainingEngine):
@@ -52,17 +70,23 @@ class AcmeEngine(TrainingEngine):
     native_cli = "acme-train"  # `pai train acme ...` runs it with native flags, streams and exit status
 
     @classmethod
-    def run(cls, settings, *, dataset, output_dir, device, hooks=None, interpreter=None) -> Run:
-        command = ["acme-train", f"--data={dataset}", f"--output={output_dir}", *to_flags(settings)]
-        run_command(ENV, command, device=device, hooks=hooks, total=settings["steps"], progress_key="loss",
-                    interpreter=interpreter, mask_device=True)
-        return Run(framework="acme", output_dir=output_dir, checkpoint=latest_checkpoint(output_dir))
+    def run(cls, settings, *, dataset, output_dir, device, hooks=None, interpreter=None):
+        request = {"flags": [f"--data={dataset}", f"--output={output_dir}", *to_flags(settings)],
+                   "steps": settings["steps"], "output_dir": str(output_dir)}
+        # The framework trains on every visible GPU, so expose only the selected one.
+        return run_worker(ENV, [json.dumps(request)], device="cuda", hooks=hooks, interpreter=interpreter,
+                          extra_env=visible_devices(device))
 ```
 
-`mask_device=True` turns `cuda:N` into `CUDA_VISIBLE_DEVICES` (relative to the caller's own mask), so a
-framework that trains on every visible GPU uses only the selected one. Logic between commands, such as reading
-an index before training, runs on the host between two `run_command` calls; `cuda_device_count()` tells it how
-many GPUs a `torchrun` launch would use.
+`visible_devices("cuda:N")` returns the `CUDA_VISIBLE_DEVICES` setting for the caller's N-th visible GPU,
+relative to the caller's own mask. The same worker serves `pai train` when `cli()` runs it through
+`run_cli(ENV, argv, worker=ENV.worker)`: there `physicalai_worker.hosted()` is false, `progress()` does nothing,
+`serve()` returns the native exit status, and the command gets the terminal, so it can prompt.
+
+A worker that starts itself again, for example once per GPU under `torchrun`, imports `physicalai_worker`
+only in the process the engine started: processes started with a fresh interpreter do not see it. Pass
+`PYTHONPATH=os.path.dirname(physicalai_worker.__file__)` to them if they need it. They also inherit
+`PHYSICALAI_WORKER_PROTOCOL_FD`, so `hosted()` is true in them; report progress from one process only.
 
 ### Packaging
 
@@ -107,4 +131,4 @@ module that does not import `physicalai.engine`.
 | Different dependencies per policy family               | `policy_envs`                                                                                                                                            |
 | Patched framework or extra export formats              | `Enablement(env=WorkerEnv(project=GitProject(..., patches=...)), provides={...})`                                                                        |
 | Export or other jobs in another script                 | `run_worker(env, args, worker=EXPORT_WORKER)`                                                                                                            |
-| Environment variables or a user-managed interpreter    | `extra_env=`, `interpreter=` on `run_worker`, `run_command` and `run_cli`                                                                                |
+| Environment variables or a user-managed interpreter    | `extra_env=`, `interpreter=` on `run_worker` and `run_cli`                                                                                               |

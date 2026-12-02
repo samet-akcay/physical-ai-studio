@@ -42,7 +42,7 @@ _EOF_GRACE_SECONDS = 2.0
 # Worker output kept for errors raised before the worker reports anything itself.
 _STDERR_TAIL_LINES = 20
 _STREAM_CHUNK_ENCODING = "utf-8"
-# Worker side of the protocol, importable in every worker; run as a script, the generic command worker.
+# Worker side of the protocol, importable in every worker; run as a script, it runs one native command.
 WORKER_MODULE = Path(__file__).with_name("physicalai_worker.py")
 # Devices that leave a masked worker every GPU the caller exposes.
 _ALL_VISIBLE_DEVICES = frozenset({"auto", "cuda", "gpu"})
@@ -156,7 +156,6 @@ def run_worker(
     expected_version: str | Version | None = None,
     worker: Path | Traversable | None = None,
     extra_env: Mapping[str, str] | None = None,
-    mask_device: bool = False,
 ) -> Run:
     """Run a framework worker with JSON-lines progress and cancellation.
 
@@ -180,10 +179,8 @@ def run_worker(
             host environment, including ``PYTHONPATH``; a bare name is looked up on ``PATH``.
         expected_version: Exact package version the worker must report.
         worker: Worker script to run instead of ``env.worker``.
-        extra_env: Additional environment variables for the worker.
-        mask_device: Expose only *device* to the worker: ``cuda:N`` selects the caller's N-th
-            visible GPU through ``CUDA_VISIBLE_DEVICES`` and the worker sees it as ``cuda``;
-            ``auto``, ``cuda`` and ``gpu`` keep every visible GPU.
+        extra_env: Additional environment variables for the worker, such as
+            :func:`visible_devices` for a framework that trains on every visible GPU.
 
     Returns:
         A :class:`Run` with the worker's native output and checkpoint paths.
@@ -199,9 +196,6 @@ def run_worker(
         raise NotImplementedError(msg)
 
     variables = dict(extra_env or {})
-    if mask_device:
-        variables.update(visible_devices(device))
-        device = "cuda"
     target, project = _target(env, accelerator, interpreter, variables)
     if project is not None and expected_version is None:
         expected_version = locked_version(env, project)
@@ -229,46 +223,6 @@ def run_worker(
     )
 
 
-def run_command(
-    env: WorkerEnv,
-    command: Sequence[str],
-    *,
-    device: str,
-    hooks: TrainHooks | None = None,
-    total: int | None = None,
-    progress_key: str | None = None,
-    **options: Any,  # ruff: ignore[any-type]  # Forwarded to run_worker.
-) -> Run:
-    """Run one native command in the worker environment over the engine protocol, with no worker script.
-
-    ``python`` as the first argument runs the environment's interpreter, and a console script name
-    such as ``lerobot-train`` runs the environment's script. Every stdout line that is a JSON object
-    with an integer ``step`` (and *progress_key*, when given) is reported as progress, with its
-    other numeric fields as metrics; cancellation terminates the command and its subprocesses.
-
-    Args:
-        env: Worker environment; ``env.package`` is the version-checked framework.
-        command: Native command and arguments.
-        device: Device string exposed to the worker.
-        hooks: Progress and cancellation hooks.
-        total: Steps the command runs, reported with each progress event.
-        progress_key: Field a JSON log line needs to count as progress, such as ``loss``.
-        **options: Further :func:`run_worker` options, such as ``accelerator``, ``interpreter``,
-            ``extra_env`` and ``mask_device``.
-
-    Returns:
-        A :class:`Run` without paths; the engine fills them in from its own output layout.
-    """
-    return run_worker(
-        env,
-        _command_arguments(command, total=total, progress_key=progress_key),
-        device=device,
-        hooks=hooks,
-        worker=WORKER_MODULE,
-        **options,
-    )
-
-
 def run_cli(
     env: WorkerEnv,
     command: Sequence[str],
@@ -281,8 +235,9 @@ def run_cli(
     """Run a native command, or a worker script, in the worker environment with inherited streams.
 
     There is no host protocol: a worker script finds :func:`physicalai_worker.hosted` false, and
-    the exit status is the native one. ``python`` and console script names resolve as in
-    :func:`run_command`.
+    the exit status is the native one. ``python`` as the first argument of a native command runs
+    the environment's interpreter, and a console script name, such as ``lerobot-train``, runs the
+    environment's script. A prompt from the command works: the command gets the terminal.
 
     Args:
         env: Worker environment.
@@ -294,15 +249,20 @@ def run_cli(
 
     Returns:
         The exit status.
+
+    Raises:
+        ValueError: If a native command is empty.
     """
     variables = {**os.environ, **(extra_env or {})}
     variables.pop("PHYSICALAI_WORKER_PROTOCOL_FD", None)
     target, _ = _target(env, accelerator, interpreter, variables)
-    arguments = list(command) if worker is not None else _command_arguments(command)
+    if worker is None and not command:
+        msg = "A native command must not be empty."
+        raise ValueError(msg)
     completed = isolate.run(
         target,
         worker if worker is not None else WORKER_MODULE,
-        arguments,
+        command,
         check=False,
         env=variables,
         helpers=(WORKER_MODULE,),
@@ -356,20 +316,6 @@ def _target(
     prepared = prepare_environment(env, accelerator)
     variables["PHYSICALAI_WORKER_PROJECT"] = str(prepared.project)
     return prepared.isolate, prepared.project
-
-
-def _command_arguments(
-    command: Sequence[str],
-    *,
-    total: int | None = None,
-    progress_key: str | None = None,
-) -> list[str]:
-    if not command or not all(isinstance(argument, str) for argument in command):
-        msg = "A native command must be a non-empty list of strings."
-        raise TypeError(msg)
-    options = [] if total is None else ["--total", str(total)]
-    options += [] if progress_key is None else ["--progress-key", progress_key]
-    return [*options, "--", *command]
 
 
 def _run_process(
@@ -704,4 +650,4 @@ def _normalize_name(value: str) -> str:
     return value.replace("_", "-").lower()
 
 
-__all__ = ["WORKER_MODULE", "WorkerProtocolError", "run_cli", "run_command", "run_worker", "visible_devices"]
+__all__ = ["WORKER_MODULE", "WorkerProtocolError", "run_cli", "run_worker", "visible_devices"]

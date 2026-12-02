@@ -114,10 +114,10 @@ Conflicting framework and Runtime dependencies are never installed into one inte
 
 A worker cannot import `physicalai`: its environment holds only the framework. The engine therefore makes the standard-library module `physicalai_worker` importable in every worker, through Runtime's `physicalai.isolate` helper modules, and plugins do not copy protocol code:
 
-- `run_command(env, command, ...)` runs a native command, such as `["acme-train", ...]` or `["python", "-m", "torch.distributed.run", ...]`, with no worker script. JSON log lines with an integer `step` become progress, and cancellation terminates the command.
 - A worker script calls `physicalai_worker.serve(work)` for the handshake, result, errors and cancellation, and `physicalai_worker.run(command)`, `progress(...)`, `cancelled` and `CancelledError` while it trains, for example to patch an in-process trainer as the LeRobot worker does.
-- `run_cli(env, command)` runs the same command or worker script with inherited streams for `pai train`, where `physicalai_worker.hosted()` is false; `TrainingEngine.cli()` uses it to run `native_cli`.
-- `run_worker(..., mask_device=True)` exposes only the selected `cuda:N` through `CUDA_VISIBLE_DEVICES`, relative to the caller's own mask.
+- `run_cli(env, command)` runs a native command, or a worker script, with inherited streams for `pai train`, where `physicalai_worker.hosted()` is false; the command gets the terminal, so it can prompt. `TrainingEngine.cli()` uses it to run `native_cli`.
+- `visible_devices(device)` returns the `CUDA_VISIBLE_DEVICES` setting that exposes only the selected `cuda:N`, relative to the caller's own mask, for `run_worker(..., extra_env=...)`.
+- A worker that starts itself again (for example under `torchrun`) sees `physicalai_worker` only in the first process; see [Add a Model Plugin](../../how-to/engine/add-a-model-plugin.md).
 
 [Add a Model Plugin](../../how-to/engine/add-a-model-plugin.md) lists the pieces a new plugin writes.
 

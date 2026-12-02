@@ -16,12 +16,11 @@ import pytest
 
 from physicalai import isolate
 from physicalai.engine import (
+    WORKER_MODULE,
     Run,
     TrainingCancelledError,
     WorkerEnv,
-    cuda_device_count,
     run_cli,
-    run_command,
     run_worker,
     visible_devices,
 )
@@ -518,42 +517,47 @@ def test_physicalai_worker_reports_a_native_command_as_progress_and_result(tmp_p
 
 
 @pytest.mark.usefixtures("_any_version")
-def test_run_command_needs_no_worker_script(tmp_path: Path) -> None:
-    env = _worker_env(tmp_path, "raise SystemExit('the worker script is not used')\n")
+def test_the_worker_module_runs_a_native_command_with_progress(tmp_path: Path) -> None:
+    """``physicalai_worker`` as the worker script runs one native command; a plugin needs no script."""
+    env = _worker_env(tmp_path, "raise SystemExit('the plugin worker script is not used')\n")
     hooks = _Hooks()
 
-    result = run_command(
+    result = run_worker(
         env,
         ["python", "-c", _TRAINER, "0"],
         device="cpu",
         hooks=hooks,
-        total=2,
-        progress_key="loss",
+        worker=WORKER_MODULE,
         interpreter=sys.executable,
     )
 
     assert result == Run(framework="demo", output_dir=None, checkpoint=None)
-    assert hooks.steps == [(1, 2, {"loss": 0.5}), (2, 2, {"loss": 0.25})]
-
-
-@pytest.mark.usefixtures("_any_version")
-def test_run_command_reports_a_failed_command(tmp_path: Path) -> None:
-    env = _worker_env(tmp_path, "")
-
+    assert hooks.steps == [(0, None, {}), (1, None, {"loss": 0.5}), (2, None, {"loss": 0.25})]
     with pytest.raises(RuntimeError, match="CalledProcessError"):
-        run_command(env, ["python", "-c", "raise SystemExit(3)"], device="cpu", interpreter=sys.executable)
-    with pytest.raises(TypeError, match="non-empty list"):
-        run_command(env, [], device="cpu", interpreter=sys.executable)
+        run_worker(
+            env,
+            ["python", "-c", "raise SystemExit(3)"],
+            device="cpu",
+            worker=WORKER_MODULE,
+            interpreter=sys.executable,
+        )
 
 
 @pytest.mark.usefixtures("_any_version")
-def test_run_command_stops_a_native_command_on_cancellation(tmp_path: Path) -> None:
+def test_the_worker_module_stops_a_native_command_on_cancellation(tmp_path: Path) -> None:
     env = _worker_env(tmp_path, "")
     hooks = _Hooks()
     hooks.should_stop = lambda: bool(hooks.steps)  # type: ignore[method-assign]
 
     with pytest.raises(TrainingCancelledError) as cancelled:
-        run_command(env, ["python", "-c", _TRAINER, "30"], device="cpu", hooks=hooks, interpreter=sys.executable)
+        run_worker(
+            env,
+            ["python", "-c", _TRAINER, "30"],
+            device="cpu",
+            hooks=hooks,
+            worker=WORKER_MODULE,
+            interpreter=sys.executable,
+        )
 
     assert cancelled.value.step == 0
 
@@ -583,25 +587,7 @@ def test_visible_devices_index_the_callers_visible_gpus(monkeypatch: pytest.Monk
     assert visible_devices("auto") == {}
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 3")
     assert visible_devices("cuda:1") == {"CUDA_VISIBLE_DEVICES": "3"}
-    assert cuda_device_count() == 2
     with pytest.raises(ValueError, match="outside"):
         visible_devices("cuda:2")
     with pytest.raises(ValueError, match="not a CUDA device"):
         visible_devices("xpu:0")
-
-
-def test_run_worker_masks_the_device_for_the_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    env = _worker_env(tmp_path, "")
-    seen: list[tuple[str, Mapping[str, str]]] = []
-
-    def fake_run_process(_env: WorkerEnv, _launch: object, *, device: str, variables: Mapping[str, str], **_: object) -> Run:
-        seen.append((device, dict(variables)))
-        return Run(framework="demo", output_dir=None, checkpoint=None)
-
-    monkeypatch.setattr(_runner, "_run_process", fake_run_process)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
-
-    run_worker(env, [], device="cuda:1", interpreter=sys.executable, mask_device=True)
-    run_worker(env, [], device="cuda:1", interpreter=sys.executable)
-
-    assert seen == [("cuda", {"CUDA_VISIBLE_DEVICES": "5"}), ("cuda:1", {})]
