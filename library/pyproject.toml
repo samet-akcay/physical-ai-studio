@@ -257,7 +257,7 @@ explicit = false
 # move to the PyPI release once one includes them.
 # shortcut: the user's Runtime fork (feat/plugin-sdk: isolate helper modules, physicalai.inference.isolated and
 # packaging); move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "8b4a045a812f2ea0031f35bb2fbd1ce254a9753b" }
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "7edf7619dcf52e794b45d99df047f9755662d18f" }
 physicalai-lerobot-policy-plugin = { path = "../plugins/policies/lerobot", editable = true }
 torchcodec = [
     { index = "pytorch-cpu", extra = "cpu" },
