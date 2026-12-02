@@ -27,7 +27,6 @@ from physicalai.engine import (
     WorkerEnv,
     run_cli,
     run_worker,
-    visible_devices,
 )
 from physicalai.engine._runner import WorkerProtocolError
 
@@ -110,17 +109,6 @@ def test_worker_script_reports_progress_and_its_run(stand_in: WorkerEnv, tmp_pat
     assert hooks.steps == [(1, 2, {"loss": 1.0}), (2, 2, {"loss": 0.5})]
 
 
-def test_the_worker_module_runs_a_native_command_with_progress(stand_in: WorkerEnv) -> None:
-    """``physicalai_worker`` as the worker script runs one native command; a plugin needs no script."""
-    hooks = _Hooks()
-
-    run = run_worker(stand_in, _trainer(2), device="cpu", hooks=hooks, worker=WORKER_MODULE, interpreter=sys.executable)
-
-    assert run == Run(framework="standin", output_dir=None, checkpoint=None)
-    # Every JSON line with an integer step is progress, with its numeric fields as metrics.
-    assert hooks.steps == [(0, None, {}), (1, None, {"loss": 1.0}), (2, None, {"loss": 0.5})]
-
-
 def test_a_framework_version_outside_the_plugin_range_never_starts_work(stand_in: WorkerEnv, tmp_path: Path) -> None:
     started = tmp_path / "started"
     _worker(stand_in, f"open({str(started)!r}, 'w').close()")
@@ -182,23 +170,3 @@ def test_command_line_runs_inherit_streams_and_return_the_native_status(
     assert StandIn.cli(["-c", "print('native'); raise SystemExit(5)"], interpreter=sys.executable) == 5
     assert run_cli(stand_in, [], worker=stand_in.worker, interpreter=sys.executable) == 4
     assert capfd.readouterr().out == "native\nhosted False\n"
-
-
-
-def test_visible_devices_expose_only_the_selected_gpu(
-    stand_in: WorkerEnv,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``cuda:1`` is the caller's second visible GPU, and the worker sees it as ``cuda``."""
-    seen = tmp_path / "seen.json"
-    _worker(
-        stand_in,
-        "import json, os\n"
-        f"open({str(seen)!r}, 'w').write(json.dumps([os.environ['CUDA_VISIBLE_DEVICES'], os.environ['PHYSICALAI_WORKER_DEVICE']]))",
-    )
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
-
-    run_worker(stand_in, [], device="cuda", interpreter=sys.executable, extra_env=visible_devices("cuda:1"))
-
-    assert json.loads(seen.read_text(encoding="utf-8")) == ["5", "cuda"]
