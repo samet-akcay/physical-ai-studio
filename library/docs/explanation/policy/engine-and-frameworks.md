@@ -43,8 +43,12 @@ class Engine(ABC):
     def capabilities(self, policy: str) -> Capabilities: ...
 
 
+    def checkpoint_path(self, source: Run | str | Path) -> Path: ...  # a run of this engine, or a path
+
+
 class TrainingEngine(Engine):
-    def cli(self, argv: Sequence[str], *, interpreter: Path | None = None) -> int: ...   # abstract
+    native_cli: ClassVar[str | None] = None                                             # e.g. "lerobot-train"
+    def cli(self, argv: Sequence[str], *, interpreter: Path | None = None) -> int: ...   # runs native_cli by default
     def run(self, settings, *, dataset, output_dir, device, hooks=None, interpreter=None) -> Run: ...
     def config_schema(self, policy: str) -> dict: ...                                   # abstract
 ```
@@ -107,6 +111,15 @@ Conflicting framework and Runtime dependencies are never installed into one inte
 | `name`             | The engine's own environment (`default`), a policy family's, or an enablement's.                                                                   |
 | `python`, `extras` | uv `--python` version and the uv extras for each accelerator profile (`cpu`, `cuda`, `xpu`), for example `{"cuda": ("cu132",)}`.                   |
 | `worker`           | Worker script; `run_worker(..., worker=...)` selects another, such as an export worker.                                                            |
+
+A worker cannot import `physicalai`: its environment holds only the framework. The engine therefore makes the standard-library module `physicalai_worker` importable in every worker, through Runtime's `physicalai.isolate` helper modules, and plugins do not copy protocol code:
+
+- `run_command(env, command, ...)` runs a native command, such as `["acme-train", ...]` or `["python", "-m", "torch.distributed.run", ...]`, with no worker script. JSON log lines with an integer `step` become progress, and cancellation terminates the command.
+- A worker script calls `physicalai_worker.serve(work)` for the handshake, result, errors and cancellation, and `physicalai_worker.run(command)`, `progress(...)`, `cancelled` and `CancelledError` while it trains, for example to patch an in-process trainer as the LeRobot worker does.
+- `run_cli(env, command)` runs the same command or worker script with inherited streams for `pai train`, where `physicalai_worker.hosted()` is false; `TrainingEngine.cli()` uses it to run `native_cli`.
+- `run_worker(..., mask_device=True)` exposes only the selected `cuda:N` through `CUDA_VISIBLE_DEVICES`, relative to the caller's own mask.
+
+[Add a Model Plugin](../../how-to/engine/add-a-model-plugin.md) lists the pieces a new plugin writes.
 
 Environments are cached by source and sync profile under `~/.cache/physicalai/isolate/<key>` (`PHYSICALAI_ISOLATE_CACHE` overrides it), a cache Studio shares with Runtime. The engine records its framework, environment name and accelerator on each environment it prepares, so `engine list` and `engine prune` see only those. A bundled project's lock must be current (`uv sync --locked`); an upstream Git project's lock is installed as is (`uv sync --frozen`). The worker reports its framework version, which must match the lock and the plugin's declared range; the host then acknowledges, and only then does training start.
 
