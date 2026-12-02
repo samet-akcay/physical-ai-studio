@@ -3,8 +3,9 @@
 
 """Run LeRobot's native CLI inside the isolated worker environment.
 
-``physicalai_worker`` handles the host protocol. Started by ``LeRobotEngine.cli()`` instead, the
-same script runs ``lerobot-train`` with inherited streams, with the same checks.
+Plain Python handler invoked by ``physicalai.isolate.Worker`` (for Studio runs with progress
+and cancellation) or ``physicalai.isolate.run_handler`` (for ``pai train lerobot`` with
+inherited terminal streams). Needs no imports from ``physicalai``.
 """
 
 from __future__ import annotations
@@ -13,12 +14,10 @@ import math
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
-
-import physicalai_worker
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from lerobot.configs.train import TrainPipelineConfig
 
@@ -77,14 +76,17 @@ class _NativeTrainModule(Protocol):
 
 
 @contextmanager
-def _report_steps(train_module: _NativeTrainModule, total_steps: list[int | None]) -> Iterator[None]:
+def _report_steps(
+    train_module: _NativeTrainModule,
+    ctx: Any,  # ruff: ignore[any-type]  # Worker context injected by physicalai.isolate.
+    total_steps: list[int | None],
+) -> Iterator[None]:
     original_update = train_module.update_policy
 
     def report_update(*args: object, **kwargs: object) -> object:
         tracker = args[0] if args else kwargs.get("tracker")
         current_step = getattr(tracker, "steps", None)
-        if physicalai_worker.cancelled.is_set():
-            raise physicalai_worker.CancelledError(current_step if isinstance(current_step, int) else None)
+        ctx.raise_if_cancelled(current_step if isinstance(current_step, int) else None)
 
         result = original_update(*args, **kwargs)
         if not isinstance(result, tuple) or not result:
@@ -96,9 +98,8 @@ def _report_steps(train_module: _NativeTrainModule, total_steps: list[int | None
             msg = "LeRobot update_policy returned a tracker without an integer 'steps' counter."
             raise TypeError(msg)
         step = updated_step + 1
-        physicalai_worker.progress(step, total_steps[0], _read_metrics(updated_tracker))
-        if physicalai_worker.cancelled.is_set():
-            raise physicalai_worker.CancelledError(step)
+        ctx.progress(step, total_steps[0], _read_metrics(updated_tracker))
+        ctx.raise_if_cancelled(step)
         return result
 
     train_module.update_policy = report_update
@@ -117,8 +118,6 @@ def _read_metrics(tracker: object) -> dict[str, float]:
     if not isinstance(values, dict):
         msg = "LeRobot tracker to_dict() must return a dictionary."
         raise TypeError(msg)
-    # Drop non-finite values (for example a skipped AMP step): the protocol is strict JSON, and
-    # one bad metric must not stop training.
     return {
         name: float(value)
         for name, value in values.items()
@@ -130,17 +129,30 @@ def _read_metrics(tracker: object) -> dict[str, float]:
     }
 
 
-def _train_native() -> dict[str, str | None]:
+def train(
+    ctx: Any,  # ruff: ignore[any-type]  # Worker context injected by physicalai.isolate.
+    argv: Sequence[str],
+) -> dict[str, str | None]:
+    """Execute LeRobot's native train command with *argv* and return run paths.
+
+    Returns:
+        Mapping with ``output_dir`` and ``checkpoint`` paths (or ``None``).
+    """
     from lerobot.scripts import lerobot_train  # ruff: ignore[import-outside-top-level]
 
+    previous_argv = sys.argv
+    sys.argv = ["lerobot-train", *argv]
     total_steps: list[int | None] = [None]
-    with _capture_config(total_steps) as configs:
-        if physicalai_worker.hosted():
-            with _report_steps(lerobot_train, total_steps):
+    try:
+        with _capture_config(total_steps) as configs:
+            if ctx.hosted:
+                with _report_steps(lerobot_train, ctx, total_steps):
+                    lerobot_train.main()
+            else:
+                # Command-line run: LeRobot's help, exits and errors propagate unchanged.
                 lerobot_train.main()
-        else:
-            # A command-line run: LeRobot's help, exits and errors propagate unchanged.
-            lerobot_train.main()
+    finally:
+        sys.argv = previous_argv
     config = configs[-1] if configs else None
     output_dir = getattr(config, "output_dir", None)
     checkpoint = None
@@ -149,17 +161,3 @@ def _train_native() -> dict[str, str | None]:
         if candidate.is_dir():
             checkpoint = str(candidate)
     return {"output_dir": str(output_dir) if output_dir is not None else None, "checkpoint": checkpoint}
-
-
-def main() -> int:
-    """Execute LeRobot's native train command.
-
-    Returns:
-        LeRobot's exit code, or the worker cancellation status.
-    """
-    sys.argv = ["lerobot-train", *sys.argv[1:]]
-    return physicalai_worker.serve(_train_native)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

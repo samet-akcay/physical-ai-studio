@@ -17,10 +17,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from packaging.version import Version
 from physicalai.engine import (
+    BundledProject,
+    Environment,
     Run,
+    SyncProfile,
     TrainHooks,
     TrainingEngine,
-    WorkerEnv,
     locked_version,
     resolve_accelerator,
     run_cli,
@@ -46,32 +48,34 @@ logger = logging.getLogger(__name__)
 
 
 _ACCELERATOR_EXTRAS = {"cpu": "cpu", "cuda": "cu132", "xpu": "xpu"}
+_WORKER = _PLUGIN_ROOT / "_worker.py"
 
 
-def _worker_env(name: str = "default") -> WorkerEnv:
-    """Declare a LeRobot worker environment from the bundled, locked ``env/`` project.
+def _lerobot_env(name: str = "default") -> Environment:
+    """Declare a LeRobot isolated environment from the bundled, locked ``env/`` project.
 
     ``default`` installs the project as is; a policy family also installs its own extra, so
     each family gets its own environment while all of them share one lock.
 
     Returns:
-        The worker environment declaration.
+        The environment declaration.
     """
     family = () if name == "default" else (name,)
-    return WorkerEnv(
-        framework="lerobot",
-        project=_PLUGIN_ROOT / "env",
-        worker=_PLUGIN_ROOT / "_worker.py",
-        distribution=_PLUGIN_DISTRIBUTION,
-        package="lerobot",
+    return Environment(
+        source=BundledProject(_PLUGIN_ROOT / "env"),
+        profiles={
+            accelerator: SyncProfile(extras=(extra, *family)) for accelerator, extra in _ACCELERATOR_EXTRAS.items()
+        },
         name=name,
-        extras={accelerator: (extra, *family) for accelerator, extra in _ACCELERATOR_EXTRAS.items()},
+        owner="lerobot",
+        package="lerobot",
+        distribution=_PLUGIN_DISTRIBUTION,
     )
 
 
-_SMOLVLA_ENV = _worker_env("smolvla")
-_PI_ENV = _worker_env("pi")
-_MOLMOACT2_ENV = _worker_env("molmoact2")
+_SMOLVLA_ENV = _lerobot_env("smolvla")
+_PI_ENV = _lerobot_env("pi")
+_MOLMOACT2_ENV = _lerobot_env("molmoact2")
 
 
 class LeRobotEngine(TrainingEngine):
@@ -83,8 +87,8 @@ class LeRobotEngine(TrainingEngine):
     """
 
     framework: ClassVar[str] = "lerobot"
-    env: ClassVar[WorkerEnv] = _worker_env()
-    policy_envs: ClassVar[Mapping[str, WorkerEnv]] = MappingProxyType(
+    env: ClassVar[Environment] = _lerobot_env()
+    policy_envs: ClassVar[Mapping[str, Environment]] = MappingProxyType(
         {
             "smolvla": _SMOLVLA_ENV,
             "pi0": _PI_ENV,
@@ -138,7 +142,8 @@ class LeRobotEngine(TrainingEngine):
                 raise FileNotFoundError(msg)
             return run_worker(
                 env,
-                [f"--config_path={config_path}"],
+                _WORKER,
+                kwargs={"argv": [f"--config_path={config_path}"]},
                 device=device,
                 hooks=hooks,
                 accelerator=worker_accelerator,
@@ -180,7 +185,7 @@ class LeRobotEngine(TrainingEngine):
         # The host only reads the command line to choose an environment. The worker script checks
         # what LeRobot resolves (a config file's `policy.path`, repeated flags, a Hub revision)
         # before training.
-        return run_cli(env, argv, worker=env.worker, accelerator=accelerator)
+        return run_cli(env, argv, entrypoint=_WORKER, accelerator=accelerator)
 
     @classmethod
     def run(
@@ -232,7 +237,8 @@ class LeRobotEngine(TrainingEngine):
         flags = [f"--{name}={_native_value(value)}" for name, value in flattened.items()]
         return run_worker(
             env,
-            flags,
+            _WORKER,
+            kwargs={"argv": flags},
             device=resolved_device,
             hooks=hooks,
             accelerator=accelerator,
@@ -578,7 +584,10 @@ def _load_native_config(path: Path) -> object:
         return None
 
 
-def _host_lerobot_version(env: WorkerEnv) -> Version:
+def _host_lerobot_version(env: Environment) -> Version:
+    if env.package is None:
+        msg = f"Environment {env.name!r} has no package configured."
+        raise RuntimeError(msg)
     try:
         host_version = Version(metadata.version(env.package))
     except (metadata.PackageNotFoundError, ValueError) as exc:

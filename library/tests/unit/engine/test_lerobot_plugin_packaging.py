@@ -57,10 +57,10 @@ def test_each_policy_family_installs_its_own_extra_of_the_shared_worker_project(
     families = {"smolvla", "pi", "molmoact2"}
 
     assert env.name == family
-    assert env.extras_for("cuda") == ("cu132", family)
-    assert env.extras_for("cpu") == ("cpu", family)
-    assert LeRobotEngine.env.extras_for("cuda") == ("cu132",)
-    assert env.key() != LeRobotEngine.env.key()
+    assert env.for_accelerator("cuda").profile.extras == tuple(sorted(("cu132", family)))
+    assert env.for_accelerator("cpu").profile.extras == tuple(sorted(("cpu", family)))
+    assert LeRobotEngine.env.for_accelerator("cuda").profile.extras == ("cu132",)
+    assert env.key("cpu") != LeRobotEngine.env.key("cpu")
     assert locked_version(env) in supported_versions(env)
     assert pyproject["project"]["optional-dependencies"][family] == [f"lerobot[{family}]>=0.7,<0.8"]
     assert [{"extra": name} for name in sorted(families)] in [

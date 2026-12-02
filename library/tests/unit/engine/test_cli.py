@@ -18,7 +18,7 @@ from uv import find_uv_bin
 
 from physicalai.cli import engine as engine_cli
 from physicalai.cli import train as train_cli
-from physicalai.engine import Engine, WorkerEnv
+from physicalai.engine import BundledProject, Engine, Environment, SyncProfile
 
 
 def test_train_parser_keeps_native_device_arguments_opaque() -> None:
@@ -52,12 +52,19 @@ def test_train_rejects_engines_that_only_package_models(monkeypatch: pytest.Monk
 
 
 def test_engine_prepare_selects_a_policy_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    base = WorkerEnv(framework="demo", project=tmp_path, worker=tmp_path / "w.py", distribution="d", package="p")
-    smol = WorkerEnv(
-        framework="demo",
+    base = Environment(
+        source=BundledProject(tmp_path),
+        profiles={"cpu": SyncProfile()},
+        name="default",
+        owner="demo",
+        distribution="d",
+        package="p",
+    )
+    smol = Environment(
+        source=BundledProject(tmp_path / "smol"),
+        profiles={"cpu": SyncProfile()},
         name="smol",
-        project=tmp_path / "smol",
-        worker=tmp_path / "w.py",
+        owner="demo",
         distribution="d",
         package="p",
     )
@@ -71,9 +78,9 @@ def test_engine_prepare_selects_a_policy_environment(monkeypatch: pytest.MonkeyP
         def policies(cls) -> list[str]:
             return ["act", "smolvla"]
 
-    calls: list[WorkerEnv] = []
+    calls: list[Environment] = []
 
-    def prepare(env: WorkerEnv, accelerator: str, *, offline: bool) -> Path:
+    def prepare(env: Environment, accelerator: str, *, offline: bool) -> Path:
         del accelerator, offline
         calls.append(env)
         return tmp_path
@@ -112,15 +119,13 @@ def _empty_worker_project(root: Path, name: str) -> Path:
 
 
 def _cpu_engine(framework: str, project: Path) -> type[Engine]:
-    env = WorkerEnv(
-        framework=framework,
-        project=project,
-        worker=project / "pyproject.toml",
+    env = Environment(
+        source=BundledProject(project),
+        profiles={"cpu": SyncProfile(python=_PYTHON)},
+        name="default",
+        owner=framework,
         distribution=f"{framework}-plugin",
         package=project.name,
-        accelerators=("cpu",),
-        extras={"cpu": ()},
-        python=_PYTHON,
     )
     return type(f"_{framework.title()}Engine", (Engine,), {"framework": framework, "env": env})
 
@@ -187,7 +192,7 @@ def test_engine_prepare_list_and_prune_manage_real_worker_environments(
     rows = [line.split("\t") for line in cli("list")]
     assert [row[:3] for row in rows] == [["demo", "default", "cpu"], ["gone", "default", "cpu"]]
     for row, framework in zip(rows, ("demo", "gone"), strict=True):
-        assert row[3] == engines[framework].env.key()[:12]
+        assert row[3] == engines[framework].env.key("cpu")[:12]
         assert re.fullmatch(r"\d+\.\d (B|KiB|MiB|GiB)", row[4])
         assert Path(row[5]) == prepared[framework]
 

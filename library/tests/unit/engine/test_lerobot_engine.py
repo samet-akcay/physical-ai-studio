@@ -17,7 +17,7 @@ import pytest
 
 pytest.importorskip("physicalai_lerobot_policy_plugin", reason="needs the lerobot extra: uv sync --extra lerobot")
 
-from physicalai.engine import Engine, Run, WorkerEnv
+from physicalai.engine import Engine, Environment, Run
 from physicalai_lerobot_policy_plugin import engine as lerobot_engine_module
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine, settings_to_flags
 
@@ -27,12 +27,15 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, list[str]]]
     """Record the environment, accelerator or device, and arguments of each worker instead of starting it."""
     calls: list[tuple[str, str, list[str]]] = []
 
-    def fake_run_cli(env: WorkerEnv, command: list[str], **kwargs: object) -> int:
-        calls.append((env.name, str(kwargs.get("accelerator")), list(command)))
+    def fake_run_cli(env: Environment, command: list[str], **kwargs: object) -> int:
+        calls.append((env.name or "default", str(kwargs.get("accelerator")), list(command)))
         return 0
 
-    def fake_run_worker(env: WorkerEnv, arguments: list[str], **kwargs: object) -> Run:
-        calls.append((env.name, str(kwargs["device"]), list(arguments)))
+    def fake_run_worker(env: Environment, entrypoint: object, method: str = "train", /, **kwargs: object) -> Run:
+        del entrypoint, method
+        call_kwargs = kwargs.get("kwargs") or {}
+        argv = call_kwargs.get("argv", []) if isinstance(call_kwargs, dict) else []
+        calls.append((env.name or "default", str(kwargs["device"]), list(argv)))
         return Run(framework="lerobot", output_dir=None, checkpoint=None)
 
     monkeypatch.setattr(lerobot_engine_module, "run_cli", fake_run_cli)

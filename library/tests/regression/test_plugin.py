@@ -232,7 +232,7 @@ def test_plugin_training_stops_in_process_when_cancelled(
 
     progress = _Progress(stop_after=2)
     settings = {**case.settings, **case.long_run}
-    with caplog.at_level(logging.WARNING, logger="physicalai.engine._runner"), pytest.raises(TrainingCancelledError) as cancelled:
+    with caplog.at_level(logging.WARNING), pytest.raises(TrainingCancelledError) as cancelled:
         Engine.get(case.engine).run(settings, dataset=regression_dataset, output_dir=tmp_path / "run", device="cpu", hooks=progress)
 
     assert cancelled.value.step == progress.steps[-1][0]

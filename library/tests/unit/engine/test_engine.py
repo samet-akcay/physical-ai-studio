@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from physicalai.engine import Enablement, Engine, Run, TrainingEngine, WorkerEnv
+from physicalai.engine import BundledProject, Enablement, Engine, Environment, Run, SyncProfile, TrainingEngine
 
 
 class _EntryPoint:
@@ -171,9 +171,14 @@ def test_engines_without_training_need_no_training_methods_and_report_none() -> 
 
 
 def test_enablements_can_declare_their_own_environments(tmp_path: Path) -> None:
-    def make_env(name: str) -> WorkerEnv:
-        return WorkerEnv(
-            framework="fake", name=name, project=tmp_path, worker=tmp_path / "w.py", distribution="d", package="p"
+    def make_env(name: str) -> Environment:
+        return Environment(
+            source=BundledProject(tmp_path),
+            profiles={"cpu": SyncProfile()},
+            name=name,
+            owner="fake",
+            distribution="d",
+            package="p",
         )
 
     class _WithEnvironments(_ExportOnlyEngine):
@@ -191,21 +196,32 @@ def test_enablements_can_declare_their_own_environments(tmp_path: Path) -> None:
         _WithEnvironments.environment("metadata-only")
 
     class _Duplicate(_WithEnvironments):
-        enablements: ClassVar[tuple[Enablement, ...]] = (Enablement(name="openvino", env=make_env("default")),)
+        enablements: ClassVar[tuple[Enablement, ...]] = (
+            Enablement(
+                name="openvino",
+                env=Environment(
+                    source=BundledProject(tmp_path / "other"),
+                    profiles={"cpu": SyncProfile()},
+                    name="default",
+                    owner="fake",
+                    distribution="d",
+                    package="p",
+                ),
+            ),
+        )
 
     with pytest.raises(ValueError, match="duplicate environment names"):
         _Duplicate.environments()
 
 
-def _policy_env(tmp_path: Path, name: str, accelerators: tuple[str, ...] = ("cpu", "cu128", "xpu")) -> WorkerEnv:
-    return WorkerEnv(
-        framework="fake",
+def _policy_env(tmp_path: Path, name: str, accelerators: tuple[str, ...] = ("cpu", "cuda", "xpu")) -> Environment:
+    return Environment(
+        source=BundledProject(tmp_path / name),
+        profiles={accel: SyncProfile(extras=(accel,)) for accel in accelerators},
         name=name,
-        project=tmp_path / name,
-        worker=tmp_path / "w.py",
+        owner="fake",
         distribution="d",
         package="p",
-        accelerators=accelerators,
     )
 
 
@@ -215,7 +231,7 @@ def test_policies_select_their_own_environment_and_others_use_the_engines(tmp_pa
 
     class _PerPolicy(_FakeEngine):
         env = default
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {
+        policy_envs: ClassVar[Mapping[str, Environment]] = {
             "pi0": shared,
             "pi05": shared,
             "smol": _policy_env(tmp_path, "smol"),
@@ -224,10 +240,13 @@ def test_policies_select_their_own_environment_and_others_use_the_engines(tmp_pa
 
     class _Clash(_FakeEngine):
         env = default
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"a": _policy_env(tmp_path, "s"), "b": _policy_env(tmp_path / "x", "s")}
+        policy_envs: ClassVar[Mapping[str, Environment]] = {
+            "a": _policy_env(tmp_path, "s"),
+            "b": _policy_env(tmp_path / "x", "s"),
+        }
 
     class _OnlyPolicyEnv(_FakeEngine):
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"smol": _policy_env(tmp_path, "smol")}
+        policy_envs: ClassVar[Mapping[str, Environment]] = {"smol": _policy_env(tmp_path, "smol")}
 
     assert _PerPolicy.environment_for_policy("pi05") is shared
     assert _PerPolicy.environment_for_policy("act") is default
@@ -244,9 +263,20 @@ def test_policies_select_their_own_environment_and_others_use_the_engines(tmp_pa
 def test_capabilities_report_the_policys_own_environment_accelerators(tmp_path: Path) -> None:
     class _PerPolicy(_FakeEngine):
         env = _policy_env(tmp_path, "default", accelerators=("cpu",))
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"tiny": _policy_env(tmp_path, "tiny", accelerators=("cu128",))}
+        policy_envs: ClassVar[Mapping[str, Environment]] = {"tiny": _policy_env(tmp_path, "tiny", accelerators=("cu128",))}
 
-    assert _PerPolicy.capabilities("tiny").training_accelerators == ("cpu", "cu128", "xpu")
+    assert _PerPolicy.capabilities("tiny").training_accelerators == ("cpu", "cuda", "xpu")
+
+
+def test_enablement_wildcard_applies_to_all_policies() -> None:
+    class _WildcardEngine(_ExportOnlyEngine):
+        enablements: ClassVar[tuple[Enablement, ...]] = (
+            Enablement(name="openvino", provides={"*": {"export": ("openvino",)}}),
+        )
+
+    caps = _WildcardEngine.capabilities("tiny")
+    assert caps.export_formats == ("native", "openvino")
+    assert caps.enablements == ("openvino",)
 
 
 def test_checkpoint_path_resolves_runs_of_the_engine_and_paths(tmp_path: Path) -> None:
