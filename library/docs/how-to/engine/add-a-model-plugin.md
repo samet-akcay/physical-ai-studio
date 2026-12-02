@@ -2,19 +2,19 @@
 
 A model plugin lets Studio train a framework's or repository's model with its own trainer, and Runtime run the
 result. The shared pieces live in `physicalai.engine` (training, in `physicalai-train`) and in Runtime
-(`physicalai.isolate` and `physicalai.inference.isolated`), so a plugin holds
+(`physicalai.isolate`), so a plugin holds
 only what is specific to its model. The LeRobot plugin (`plugins/policies/lerobot`) is a complete example: it
 trains in process through a worker script and runs inference in the Runtime process. See [Native Framework Engines](../../explanation/policy/engine-and-frameworks.md) for the
 concepts.
 
 ## Minimal pieces
 
-| Piece             | What the plugin writes                                                                                                            | Shared code it uses                                                                       |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Locked env        | `env/pyproject.toml` and `uv.lock` pinning the framework, or a `GitProject` at a commit; one `WorkerEnv`                          | `physicalai.isolate` prepares and caches it; the engine checks the locked version         |
-| Training glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`) and a worker script                          | `run_worker`, `run_cli`, `visible_devices`, `physicalai_worker`                           |
-| Packaging         | `export()`: which checkpoint files to copy and the manifest                                                                       | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`         |
-| Inference handler | A `RuntimeAdapter`; when the framework cannot share Runtime's interpreter, a worker script with `load`/`predict`/`reset` handlers | `IsolatedWorker` and `physicalai_inference_worker.serve` (pickle-free frames, life cycle) |
+| Piece             | What the plugin writes                                                                                   | Shared code it uses                                                               |
+| ----------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Locked env        | `env/pyproject.toml` and `uv.lock` pinning the framework, or a `GitProject` at a commit; one `WorkerEnv` | `physicalai.isolate` prepares and caches it; the engine checks the locked version |
+| Training glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`) and a worker script | `run_worker`, `run_cli`, `visible_devices`, `physicalai_worker`                   |
+| Packaging         | `export()`: which checkpoint files to copy and the manifest                                              | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine` |
+| Inference handler | A `RuntimeAdapter`; run in process, or in your own worker                                                | `physicalai.isolate` prepares and starts the worker                               |
 
 ### Locked environment
 
@@ -118,9 +118,9 @@ import `physicalai.engine`; both the adapter and the exporter import it.
 ### Inference handler
 
 Register a `RuntimeAdapter` under the `physicalai.inference.adapters` entry point. Run the model in process when
-the framework's dependencies fit Runtime's, as LeRobot does. Otherwise follow Runtime's
-[isolated worker guide](https://github.com/openvinotoolkit/physicalai/blob/main/docs/how-to/inference/run-a-policy-in-an-isolated-worker.md):
-the worker script only defines `load`, `predict` and `reset`, and the adapter only maps observations and actions.
+the framework's dependencies fit Runtime's, as LeRobot does. Otherwise run it in your own worker, started from
+its locked environment with `physicalai.isolate.start()`; the adapter then maps observations and actions to the
+worker's messages.
 Inference must work on a host without `physicalai-train`, so keep environment declarations for inference in a
 module that does not import `physicalai.engine`.
 
