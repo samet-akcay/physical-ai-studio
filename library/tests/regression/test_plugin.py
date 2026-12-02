@@ -19,6 +19,7 @@ golden recorded with ``--update-golden``.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess  # nosec B404  # Runs the installed `physicalai` CLI with a fixed argument list.
 import sys
 from dataclasses import dataclass, field
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.regression, pytest.mark.integration]
 
 STEPS = 5
+# A run too long to finish before a cancellation request reaches the worker.
+LONG_RUN = 200
 
 
 class NativePolicy(Protocol):
@@ -60,6 +63,8 @@ class Case:
     native: Callable[[Path], NativePolicy]
     runtime_input: Callable[[Mapping[str, np.ndarray]], dict[str, np.ndarray]]
     weights: str
+    # Settings overrides for a LONG_RUN-step run that writes no checkpoint on the way.
+    long_run: Mapping[str, Any]
     losses: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
     actions: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
 
@@ -135,20 +140,21 @@ CASES = {
         native=_LeRobotNative,
         runtime_input=lambda frame: {"observation.state": frame["state"], "observation.images.top": frame["image"]},
         weights="model.safetensors",
+        long_run={"steps": LONG_RUN, "save_freq": LONG_RUN},
     ),
 }
 
 
 class _Progress:
-    def __init__(self) -> None:
+    def __init__(self, stop_after: int | None = None) -> None:
         self.steps: list[tuple[int, int | None, dict[str, float]]] = []
+        self.stop_after = stop_after
 
     def on_step(self, step: int, total: int | None, metrics: Mapping[str, float]) -> None:
         self.steps.append((step, total, dict(metrics)))
 
-    @staticmethod
-    def should_stop() -> bool:
-        return False
+    def should_stop(self) -> bool:
+        return self.stop_after is not None and len(self.steps) >= self.stop_after
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
@@ -205,3 +211,30 @@ def test_plugin_regression(
     np.testing.assert_array_equal(np.stack(runtime_actions), np.stack(native_actions))
     expected.close("actions", native_actions, **case.actions)
     expected.save()
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_plugin_training_stops_in_process_when_cancelled(
+    name: str,
+    regression_dataset: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Studio's cancel button: the worker stops the native trainer between steps and reports the last one.
+
+    Cancellation reaches the worker asynchronously, so the run gets many steps and the check is that it
+    stopped after the request, at the step it last reported. The host must not have had to terminate
+    it: that fallback also raises ``TrainingCancelledError``, after a grace period.
+    """
+    case = CASES[name]
+    pytest.importorskip(f"physicalai_{case.engine}_policy_plugin", reason=f"needs the {case.engine} extra")
+    from physicalai.engine import Engine, TrainingCancelledError  # noqa: PLC0415
+
+    progress = _Progress(stop_after=2)
+    settings = {**case.settings, **case.long_run}
+    with caplog.at_level(logging.WARNING, logger="physicalai.engine._runner"), pytest.raises(TrainingCancelledError) as cancelled:
+        Engine.get(case.engine).run(settings, dataset=regression_dataset, output_dir=tmp_path / "run", device="cpu", hooks=progress)
+
+    assert cancelled.value.step == progress.steps[-1][0]
+    assert 2 <= cancelled.value.step < LONG_RUN
+    assert not [record for record in caplog.records if "unresponsive" in record.getMessage()]

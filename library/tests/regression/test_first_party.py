@@ -7,9 +7,15 @@ Parity (native policy vs Runtime ``InferenceModel`` on the exported package) is 
 catch drift in what both sides compute: per-step training losses, native action chunks for the
 fixed frames, and each backend's manifest and file list.
 
-SmolVLA and Pi0.5 need pretrained vision-language backbones from the Hub, so they stay in the GPU
-integration job (``tests/integration/test_first_party_e2e.py``). Diffusion has no first-party
-implementation; the LeRobot plugin case covers native LeRobot policies.
+Cases: Physical AI's own ACT, and the first-party LeRobot wrapper family
+(``physicalai.policies.lerobot``), which trains and exports through the same ``Trainer`` but runs
+LeRobot's modeling code; the LeRobot *plugin* (``test_plugin.py``) is a different path. SmolVLA and
+Pi0.5 need pretrained vision-language backbones from the Hub, so they stay in the GPU integration job
+(``tests/integration/test_first_party_e2e.py``).
+
+shortcut: no wrapper Diffusion case yet. With a tiny config, the batch reaching LeRobot's diffusion
+model had 4 actions against a horizon of 64, whatever ``horizon`` and ``delta_timestamps`` were
+passed; add the case (goldens only, its noise is random) once that is understood.
 """
 
 from __future__ import annotations
@@ -61,16 +67,51 @@ def _act() -> Policy:
     )
 
 
+def _lerobot_act() -> Policy:
+    from physicalai.policies.lerobot import ACT  # noqa: PLC0415
+
+    return ACT(
+        chunk_size=4,
+        n_action_steps=4,
+        pretrained_backbone_weights=None,
+        dim_model=32,
+        n_heads=2,
+        dim_feedforward=64,
+        n_encoder_layers=1,
+        n_decoder_layers=1,
+        use_vae=False,
+        dropout=0.0,
+        optimizer_lr=1e-3,
+        optimizer_lr_backbone=1e-3,
+    )
+
+
+def _observation_input(frame: dict[str, np.ndarray]) -> dict[str, Any]:
+    return _observation(frame).to_numpy().to_dict(flatten=False)
+
+
 @dataclass(frozen=True)
 class Case:
-    """One first-party policy: how to build it, and how far its goldens may drift across hosts."""
+    """One first-party policy: how to build and feed it, and how far its goldens may drift across hosts."""
 
     build: Callable[[], Policy]
+    runtime_input: Callable[[dict[str, np.ndarray]], dict[str, Any]] = field(default=lambda frame: _runtime_input(frame))
+    delta_timestamps: dict[str, list[float]] | None = None
+    # A known bug that makes Runtime differ from the native policy; the test fails once it is fixed.
+    export_bug: str | None = None
     losses: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
     actions: dict[str, float] = field(default_factory=lambda: {"rtol": 1e-4, "atol": 1e-5})
 
 
-CASES = {"act": Case(_act)}
+CASES = {
+    "act": Case(_act),
+    "lerobot-act": Case(
+        _lerobot_act,
+        runtime_input=_observation_input,
+        delta_timestamps={"action": [step / 10 for step in range(4)]},  # The chunk, at the dataset's 10 fps.
+        export_bug="the LeRobot wrapper's torch package returns normalized actions",
+    ),
+}
 
 
 class _Losses(lightning.Callback):
@@ -114,6 +155,7 @@ def trained(
         train_batch_size=4,
         num_workers=0,
         persistent_workers=False,
+        delta_timestamps=CASES[request.param].delta_timestamps,
     )
     trainer.fit(policy, datamodule=datamodule)
     return request.param, policy.eval(), losses.values
@@ -155,6 +197,9 @@ def test_exported_package_matches_native_policy(
     from physicalai.train import Trainer  # noqa: PLC0415
 
     name, policy, _ = trained
+    if backend not in {getattr(supported, "value", supported) for supported in policy.get_supported_export_backends()}:
+        pytest.skip(f"{name} does not export to {backend}")
+    spec = CASES[name]
     case = golden(f"first_party-{name}")
     frames = fixed_frames()
     package = tmp_path / backend
@@ -163,9 +208,31 @@ def test_exported_package_matches_native_policy(
 
     with torch.inference_mode():
         native = np.stack([policy.predict_action_chunk(_observation(frame))[0].numpy() for frame in frames])
-    exported = np.stack([model.predict_action_chunk(_runtime_input(frame)) for frame in frames])
     # Parity only catches input-handling bugs if the frames lead to clearly different actions.
     assert np.ptp(native, axis=0).max() > 100 * PARITY["atol"]
+    try:
+        _check_parity(policy, model, frames, native, spec.runtime_input)
+    except AssertionError:
+        if spec.export_bug is None:
+            raise
+    else:
+        if spec.export_bug is not None:
+            pytest.fail(f"{name} now matches through Runtime; remove its export_bug ({spec.export_bug}).")
+
+    case.close("actions", native, **spec.actions)
+    case.equal(f"{backend}.manifest", json.loads((package / "manifest.json").read_text(encoding="utf-8")))
+    case.equal(f"{backend}.files", package_files(package))
+    case.save()
+
+
+def _check_parity(
+    policy: Policy,
+    model: Any,  # noqa: ANN401
+    frames: list[dict[str, np.ndarray]],
+    native: np.ndarray,
+    runtime_input: Callable[[dict[str, np.ndarray]], dict[str, Any]],
+) -> None:
+    exported = np.stack([model.predict_action_chunk(runtime_input(frame)) for frame in frames])
     np.testing.assert_allclose(exported, native, **PARITY)
 
     native_steps, exported_steps = [], []
@@ -176,10 +243,5 @@ def test_exported_package_matches_native_policy(
         for frame in episode:
             with torch.inference_mode():
                 native_steps.append(policy.select_action(_observation(frame)).reshape(-1).numpy())
-            exported_steps.append(model.select_action(_runtime_input(frame)))
+            exported_steps.append(model.select_action(runtime_input(frame)))
     np.testing.assert_allclose(np.stack(exported_steps), np.stack(native_steps), **PARITY)
-
-    case.close("actions", native, **CASES[name].actions)
-    case.equal(f"{backend}.manifest", json.loads((package / "manifest.json").read_text(encoding="utf-8")))
-    case.equal(f"{backend}.files", package_files(package))
-    case.save()
