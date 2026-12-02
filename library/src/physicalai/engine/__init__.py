@@ -43,6 +43,7 @@ from ._environment import (
     supported_versions,
     to_isolate_environment,
 )
+from ._packaging import copy_files, staged_package
 from ._runner import WORKER_MODULE, run_cli, run_worker, visible_devices
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError, WorkerEnv
 
@@ -341,6 +342,7 @@ __all__ = [
     "TrainingCancelledError",
     "TrainingEngine",
     "WorkerEnv",
+    "copy_files",
     "interpreter_for",
     "list_prepared",
     "locked_version",
@@ -352,6 +354,7 @@ __all__ = [
     "run_cli",
     "run_worker",
     "scripts_dir",
+    "staged_package",
     "supported_versions",
     "to_isolate_environment",
     "visible_devices",

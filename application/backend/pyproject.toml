@@ -142,9 +142,9 @@ explicit = false
 [tool.uv.sources]
 # Same Runtime as the library: main, for `physicalai.isolate` with its cache API (openvinotoolkit/physicalai#490);
 # move to the PyPI release once one includes it.
-# shortcut: the user's Runtime fork (feat/plugin-sdk: isolate helper modules, physicalai.inference.isolated and
-# packaging); move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "7edf7619dcf52e794b45d99df047f9755662d18f" }
+# shortcut: the user's Runtime fork (feat/plugin-sdk: isolate helper modules and terminal hand-over);
+# move to an openvinotoolkit/physicalai rev before merging.
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "3ef9dc7a5eeacb91918867c594782e0f5475c708" }
 physicalai-train = { path = "../../library", editable = true }
 torchao = [
     { index = "pytorch-cpu", extra = "cpu" },

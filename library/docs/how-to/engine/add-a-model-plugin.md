@@ -2,7 +2,7 @@
 
 A model plugin lets Studio train a framework's or repository's model with its own trainer, and Runtime run the
 result. The shared pieces live in `physicalai.engine` (training, in `physicalai-train`) and in Runtime
-(`physicalai.isolate`, `physicalai.inference.packaging` and `physicalai.inference.isolated`), so a plugin holds
+(`physicalai.isolate` and `physicalai.inference.isolated`), so a plugin holds
 only what is specific to its model. The LeRobot plugin (`plugins/policies/lerobot`) is a complete example: it
 trains in process through a worker script and runs inference in the Runtime process. See [Native Framework Engines](../../explanation/policy/engine-and-frameworks.md) for the
 concepts.
@@ -13,7 +13,7 @@ concepts.
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | Locked env        | `env/pyproject.toml` and `uv.lock` pinning the framework, or a `GitProject` at a commit; one `WorkerEnv`                          | `physicalai.isolate` prepares and caches it; the engine checks the locked version         |
 | Training glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`) and a worker script                          | `run_worker`, `run_cli`, `visible_devices`, `physicalai_worker`                           |
-| Packaging         | `export()`: which checkpoint files to copy and the manifest                                                                       | `Engine.checkpoint_path`, `staged_package`, `copy_files`                                  |
+| Packaging         | `export()`: which checkpoint files to copy and the manifest                                                                       | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`         |
 | Inference handler | A `RuntimeAdapter`; when the framework cannot share Runtime's interpreter, a worker script with `load`/`predict`/`reset` handlers | `IsolatedWorker` and `physicalai_inference_worker.serve` (pickle-free frames, life cycle) |
 
 ### Locked environment
@@ -91,8 +91,8 @@ only in the process the engine started: processes started with a fresh interpret
 ### Packaging
 
 ```python
+from physicalai.engine import copy_files, staged_package
 from physicalai.inference.manifest import Manifest, MetadataSpec, ModelSpec, PolicySource, PolicySpec
-from physicalai.inference.packaging import copy_files, staged_package
 
 
 class AcmeEngine(TrainingEngine):
@@ -110,6 +110,10 @@ class AcmeEngine(TrainingEngine):
             ).save(package / "manifest.json")
         return Path(output_path)
 ```
+
+Writing a package is export, which Studio owns, so these helpers come from `physicalai.engine`. Keep what the
+Runtime adapter reads from a package (a descriptor loader, I/O mappings, constants) in a module that does not
+import `physicalai.engine`; both the adapter and the exporter import it.
 
 ### Inference handler
 

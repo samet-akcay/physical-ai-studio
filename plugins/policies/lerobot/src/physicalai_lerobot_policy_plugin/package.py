@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from physicalai.inference.packaging import copy_files, staged_package
+from physicalai.engine import copy_files, staged_package
 
 from .policy_support import require_supported_policy, validate_processor_configs
 
