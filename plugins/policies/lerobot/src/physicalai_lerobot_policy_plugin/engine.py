@@ -69,6 +69,7 @@ def _lerobot_env(name: str = "default") -> Environment:
         name=name,
         owner="lerobot",
         package="lerobot",
+        version_spec=">=0.7,<0.8",
         distribution=_PLUGIN_DISTRIBUTION,
     )
 

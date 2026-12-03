@@ -80,10 +80,10 @@ def test_engine_prepare_selects_a_policy_environment(monkeypatch: pytest.MonkeyP
 
     calls: list[Environment] = []
 
-    def prepare(env: Environment, accelerator: str, *, offline: bool) -> Path:
+    def prepare(env: Environment, accelerator: str, *, offline: bool) -> isolate.PreparedEnvironment:
         del accelerator, offline
         calls.append(env)
-        return tmp_path
+        return isolate.PreparedEnvironment(path=tmp_path, key="0" * 64, profile=SyncProfile())
 
     monkeypatch.setattr(Engine, "get", classmethod(lambda cls, name: _Demo))
     monkeypatch.setattr(engine_cli, "prepare", prepare)

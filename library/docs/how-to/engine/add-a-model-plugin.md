@@ -6,13 +6,17 @@ Runtime deployment packages (OpenVINO IR, ONNX, etc.) that run directly in `Infe
 and zero framework dependencies.
 
 ```text
-physicalai.isolate   (Pure infrastructure — stdlib only: Environment, uv cache, run(), Worker)
-        │ used ONLY by orchestrators (Engines)
-        ▼
-Engine               (Orchestrator: train / cli / run / export / optional native eval)
-        │ exports self-contained Runtime package (OpenVINO IR / ONNX + manifest.json)
-        ▼
-physicalai.inference (Pure atomic runtime: InferenceModel & RemoteInferenceModel — zero isolate)
+physicalai.isolate   (Pure infrastructure — stdlib only, lazy numpy: Environment, cache, run(), Worker)
+        │                                          │
+        │ used by orchestrators (Engines)          │ composed directly by Tier 1/2 plugin
+        ▼                                          │ RuntimeAdapters (~40 LoC) — NOT inference core!
+Engine               (train / cli / run / export)  ▼
+        │ writes Runtime package             Plugin RuntimeAdapter (entry point)
+        │                                      • Tier 1/2: delegates to isolate.Worker
+        │                                      • Tier 3:   in-process OV/ONNX (zero isolate)
+        ▼                                          │
+physicalai.inference (Pure atomic runtime — ZERO isolate, ZERO workers: InferenceModel, RuntimeAdapter,
+                      ComponentRegistry, OpenVINOAdapter, ONNXAdapter, RemoteInferenceModel)
 ```
 
 The LeRobot plugin (`plugins/policies/lerobot`) is a complete example. See
@@ -42,6 +46,7 @@ ENV = Environment(
     name="default",
     owner="acme",
     package="acme",  # distribution whose locked version Worker verifies before importing handler code
+    version_spec=">=1.0,<2.0",  # optional range for user-managed --interpreter without host framework deps
     distribution="physicalai-acme-policy-plugin",
 )
 ```
@@ -131,12 +136,17 @@ caller's existing mask. The same `train` handler serves `pai train` when `cli()`
 
 ### Deployment inference
 
-Exported OpenVINO / ONNX packages load directly into Runtime's atomic `InferenceModel(export_dir)` in-process
-(zero `isolate`, zero workers) — or over the network via `InferenceServer` + `RemoteInferenceModel`. When a
-framework also supports compatible in-process native inference (like LeRobot), register a plain `RuntimeAdapter`
-under `physicalai.inference.adapters`. When a framework needs Day-1 native evaluation or rollout inside its own
-incompatible venv before an OpenVINO/ONNX export exists, keep that orchestration on the `Engine` using
-`isolate.Worker` rather than coupling `InferenceModel` or `RuntimeAdapter` to subprocesses.
+Core `physicalai.inference` (`InferenceModel`, `RuntimeAdapter`, `OpenVINOAdapter`, `ONNXAdapter`,
+`RemoteInferenceModel`) stays 100% pure with zero `isolate` or worker coupling:
+
+- **Tier 3 (Pure Edge):** Exported OpenVINO / ONNX packages load directly into `InferenceModel(export_dir)`
+  in-process — `isolate` is never imported or invoked.
+- **Tier 1 / Tier 2 (Day-1 Native or Patched Hybrid):** Register a thin `RuntimeAdapter` under
+  `physicalai.inference.adapters` that composes `physicalai.isolate.Worker` directly (~40–60 LoC) and
+  implements `load()`, `predict()`, `reset()`, and `close()`. `InferenceModel.reset()` invokes
+  `adapter.reset()` automatically, so plugins do not need `*ResetCallback` manifest entries.
+- **Remote Deployment:** Any package loaded by `InferenceModel` can be served over Zenoh via
+  `InferenceServer` and consumed from a constrained robot with `RemoteInferenceModel`.
 
 ### Regression case
 

@@ -25,25 +25,21 @@ from physicalai.isolate import (
     GitProject,
     PatchFile,
     PatchSeries,
+    PreparedEnvironment,
     ProjectSource,
     PublishedPatches,
     SyncProfile,
+    resolve_accelerator,
 )
 
 from . import _registry
 from ._environment import (
-    PreparedEnvironment,
-    interpreter_for,
     list_prepared,
     locked_version,
     prepare,
-    prepare_environment,
     prune,
     prune_prepared,
-    resolve_accelerator,
-    scripts_dir,
     supported_versions,
-    to_isolate_environment,
 )
 from ._packaging import copy_files, staged_package
 from ._runner import WorkerProtocolError, run_cli, run_job, run_worker, visible_devices
@@ -368,20 +364,16 @@ __all__ = [
     "TrainingEngine",
     "WorkerProtocolError",
     "copy_files",
-    "interpreter_for",
     "list_prepared",
     "locked_version",
     "prepare",
-    "prepare_environment",
     "prune",
     "prune_prepared",
     "resolve_accelerator",
     "run_cli",
     "run_job",
     "run_worker",
-    "scripts_dir",
     "staged_package",
     "supported_versions",
-    "to_isolate_environment",
     "visible_devices",
 ]

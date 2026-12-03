@@ -144,7 +144,7 @@ explicit = false
 # move to the PyPI release once one includes it.
 # shortcut: samet-akcay/physicalai fork (feat/unified-isolate-worker: unified isolate.Worker and Environment);
 # move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/samet-akcay/physicalai.git", rev = "eaa9d895756ea8d0eb5d3da59cb5b266a522a90c" }
+physicalai = { git = "https://github.com/samet-akcay/physicalai.git", rev = "785f01611d8a9de76dc31656440c9f5fda4a21e2" }
 physicalai-train = { path = "../../library", editable = true }
 torchao = [
     { index = "pytorch-cpu", extra = "cpu" },

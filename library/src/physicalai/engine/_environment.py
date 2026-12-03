@@ -1,72 +1,24 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Engine cache management and metadata helpers built on ``physicalai.isolate``."""
+"""Engine cache queries, pruning, and PEP 440 version helpers built on ``physicalai.isolate``."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
 from importlib import metadata
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
-from physicalai.isolate import Environment, resolve_accelerator
+from physicalai.isolate import Environment, PreparedEnvironment, resolve_accelerator
 
 from physicalai import isolate
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-
-
-@dataclass(frozen=True)
-class PreparedEnvironment:
-    """A cached ``physicalai.isolate`` environment prepared from an :class:`Environment`.
-
-    Attributes:
-        framework: Owning engine identifier (``env.owner``).
-        name: Environment name within the framework (``env.name``).
-        accelerator: Canonical accelerator profile that was synchronized.
-        key: Canonical ``physicalai.isolate`` content key.
-        distribution: Plugin distribution that declared the environment.
-        isolate: The isolate environment used to launch workers.
-        size_bytes: On-disk size when measured.
-    """
-
-    framework: str
-    name: str
-    accelerator: str
-    key: str
-    distribution: str
-    isolate: isolate.PreparedEnvironment = field(repr=False, compare=False)
-    size_bytes: int = 0
-
-    @property
-    def path(self) -> Path:
-        """Environment root containing ``project`` and ``venv``."""
-        return self.isolate.path
-
-    @property
-    def python(self) -> Path:
-        """The environment's Python executable."""
-        return self.isolate.python
-
-    @property
-    def project(self) -> Path:
-        """The materialized uv project the environment was built from."""
-        return self.isolate.project
-
-
-def to_isolate_environment(env: Environment, accelerator: str = "auto") -> isolate.Environment:
-    """Resolve *env* to a concrete single-profile ``isolate.Environment`` for *accelerator*.
-
-    Returns:
-        The concrete single-profile Runtime environment.
-    """
-    return env.for_accelerator(accelerator)
+    from pathlib import Path
 
 
 def locked_version(env: Environment, project: Path | None = None) -> Version:
@@ -79,17 +31,21 @@ def locked_version(env: Environment, project: Path | None = None) -> Version:
 
 
 def supported_versions(env: Environment) -> SpecifierSet | None:
-    """Read the package version range declared by *env*'s plugin distribution, if any.
+    """Read the package version range declared for *env*, if any.
 
-    Plugins that depend on a PyPI framework declare their range. Plugins for frameworks
-    pinned by Git commit declare none; their environments are verified by exact lock.
+    Prefers an explicit :attr:`~physicalai.isolate.Environment.version_spec` so
+    torch-free plugins without host framework dependencies can still declare
+    supported user-interpreter ranges. Falls back to the plugin distribution's
+    unmarked requirement on :attr:`~physicalai.isolate.Environment.package`.
 
     Returns:
-        The declared specifier, or ``None`` when the plugin declares no requirement.
+        The declared specifier, or ``None`` when neither source declares one.
 
     Raises:
         LookupError: If the plugin declares more than one unmarked requirement on the package.
     """
+    if env.version_spec is not None:
+        return SpecifierSet(env.version_spec)
     if env.package is None or env.distribution is None:
         return None
     package_name = _normalize_distribution_name(env.package)
@@ -113,67 +69,34 @@ def supported_versions(env: Environment) -> SpecifierSet | None:
     return SpecifierSet(str(requirements[0]))
 
 
-def prepare(env: Environment, accelerator: str = "auto", *, offline: bool = False) -> Path:
-    """Create or reuse the cached environment for *env* and return its Python interpreter.
+def prepare(env: Environment, accelerator: str = "auto", *, offline: bool = False) -> PreparedEnvironment:
+    """Prepare or reuse the cached ``physicalai.isolate`` environment for *env*.
 
     Returns:
-        Path to the prepared worker Python executable.
+        The prepared environment.
     """
-    return prepare_environment(env, accelerator, offline=offline).python
-
-
-def prepare_environment(
-    env: Environment,
-    accelerator: str = "auto",
-    *,
-    offline: bool = False,
-) -> PreparedEnvironment:
-    """Create or reuse the immutable isolated environment for *env*.
-
-    ``Environment.prepare()`` records standard ``env.*`` labels directly in the isolate cache,
-    so ``physicalai engine list`` and ``prune`` discover engine environments uniformly while
-    leaving unlabeled isolate environments untouched.
-
-    Returns:
-        The prepared environment with engine metadata.
-    """
-    selected, _ = env.resolve(accelerator)
-    name = env.name or "default"
-    framework = env.owner or name
-    accel = selected or "default"
-    prepared = env.prepare(
-        accelerator,
-        offline=offline,
-        labels={"env.name": name, "env.owner": framework, "env.accelerator": accel},
-    )
-    return PreparedEnvironment(
-        framework=framework,
-        name=name,
-        accelerator=accel,
-        key=prepared.key,
-        distribution=env.distribution or "",
-        isolate=prepared,
-    )
+    return env.prepare(accelerator, offline=offline)
 
 
 def list_prepared() -> list[PreparedEnvironment]:
-    """List labeled plugin environments in the isolate cache and their on-disk size.
+    """List engine-owned environments in the isolate cache.
 
-    Environments prepared without ``env.owner`` labels are left untouched and not listed.
+    Environments prepared without an ``env.owner`` label are left untouched and not listed.
 
     Returns:
-        Environments sorted by framework, name, accelerator, and path.
+        Prepared environments sorted by owner, name, accelerator, and path.
     """
-    prepared = [
-        replace(environment, size_bytes=_directory_size(environment.path)) for environment in _engine_environments()
-    ]
-    return sorted(prepared, key=lambda item: (item.framework, item.name, item.accelerator, str(item.path)))
+    owned = [environment for environment in isolate.list_prepared() if environment.owner is not None]
+    return sorted(
+        owned,
+        key=lambda item: (item.owner or "", item.name or "default", item.accelerator or "default", str(item.path)),
+    )
 
 
 def prune_prepared(current: Iterable[Environment]) -> list[Path]:
-    """Remove cached plugin environments no current engine or enablement declares.
+    """Remove cached engine-owned environments no current engine or enablement declares.
 
-    Environments prepared without ``env.owner`` labels are left untouched.
+    Environments prepared without an ``env.owner`` label are left untouched.
 
     Args:
         current: Every environment declared by installed engines and their enablements.
@@ -189,10 +112,10 @@ def prune_prepared(current: Iterable[Environment]) -> list[Path]:
         valid_keys.setdefault(identity, set()).update(keys)
 
     removed = []
-    for environment in _engine_environments():
-        allowed = valid_keys.get((environment.framework, environment.name), set())
+    for environment in list_prepared():
+        allowed = valid_keys.get((environment.owner or "", environment.name or "default"), set())
         if environment.key not in allowed:
-            isolate.remove_prepared(environment.isolate)
+            isolate.remove_prepared(environment)
             removed.append(environment.path)
     return sorted(removed)
 
@@ -206,63 +129,12 @@ def prune() -> list[Path]:
     from . import Engine  # ruff: ignore[import-outside-top-level]  # Avoid import cycle during package init.
 
     current: list[Environment] = []
-    for name in {environment.framework for environment in _engine_environments()}:
+    for owner in {environment.owner for environment in list_prepared() if environment.owner is not None}:
         try:
-            current.extend(Engine.get(name).environments())
+            current.extend(Engine.get(owner).environments())
         except ValueError:
             continue
     return prune_prepared(current)
-
-
-def interpreter_for(
-    env: Environment,
-    *,
-    accelerator: str = "auto",
-    interpreter: str | Path | None = None,
-) -> Path:
-    """Choose a supplied interpreter or provision the locked environment.
-
-    Returns:
-        The Python executable to run.
-    """
-    if interpreter is not None:
-        return isolate.ExternalInterpreter(interpreter).python
-    return prepare(env, accelerator)
-
-
-def scripts_dir(interpreter: str | Path) -> Path:
-    """Return the scripts directory adjacent to a Python interpreter.
-
-    Returns:
-        Directory containing scripts installed beside the interpreter.
-    """
-    return Path(interpreter).expanduser().parent
-
-
-def _engine_environments() -> list[PreparedEnvironment]:
-    listed = (_engine_environment(environment) for environment in isolate.list_prepared())
-    return [environment for environment in listed if environment is not None]
-
-
-def _engine_environment(environment: isolate.PreparedEnvironment) -> PreparedEnvironment | None:
-    try:
-        framework = environment.labels["env.owner"]
-        name = environment.labels["env.name"]
-        accelerator = environment.labels["env.accelerator"]
-        key = environment.labels["env.key"]
-    except KeyError:
-        return None
-    distribution = environment.labels.get("env.distribution", "")
-    return PreparedEnvironment(framework, name, accelerator, key, distribution, isolate=environment)
-
-
-def _directory_size(root: Path) -> int:
-    size = 0
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        size += path.stat().st_size
-    return size
 
 
 def _normalize_distribution_name(name: str) -> str:
@@ -271,15 +143,11 @@ def _normalize_distribution_name(name: str) -> str:
 
 __all__ = [
     "PreparedEnvironment",
-    "interpreter_for",
     "list_prepared",
     "locked_version",
     "prepare",
-    "prepare_environment",
     "prune",
     "prune_prepared",
     "resolve_accelerator",
-    "scripts_dir",
     "supported_versions",
-    "to_isolate_environment",
 ]

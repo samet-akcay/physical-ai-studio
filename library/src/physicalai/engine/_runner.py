@@ -14,7 +14,7 @@ from physicalai.isolate import WorkerProtocolError
 
 from physicalai import isolate
 
-from ._environment import prepare_environment, supported_versions
+from ._environment import supported_versions
 from ._types import Environment, Run, TrainHooks, TrainingCancelledError
 
 if TYPE_CHECKING:
@@ -201,7 +201,7 @@ def _resolve_target(
 ) -> isolate.PreparedEnvironment | isolate.ExternalInterpreter:
     if interpreter is not None:
         return isolate.ExternalInterpreter(interpreter)
-    return prepare_environment(env, accelerator).isolate
+    return env.prepare(accelerator)
 
 
 def _version_predicate(supported: Any) -> Any:  # ruff: ignore[any-type]
