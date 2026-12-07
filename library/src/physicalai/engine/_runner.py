@@ -14,7 +14,7 @@ from physicalai.isolate import WorkerProtocolError
 
 from physicalai import isolate
 
-from ._environment import prepare_environment, supported_versions
+from ._environment import supported_versions
 from ._types import Environment, Run, TrainHooks, TrainingCancelledError
 
 if TYPE_CHECKING:
@@ -53,12 +53,9 @@ def run_job(
         TrainingCancelledError: If *hooks* requested cancellation.
         RuntimeError: If the worker handler raised an exception.
     """
-    target = _resolve_target(env, accelerator, interpreter)
-    variables = dict(os.environ)
-    if extra_env:
-        variables.update(extra_env)
+    extra = dict(extra_env or {})
     if device is not None:
-        variables["PHYSICALAI_WORKER_DEVICE"] = device
+        extra["PHYSICALAI_WORKER_DEVICE"] = device
 
     supported = supported_versions(env)
     version_check = _version_predicate(supported) if supported is not None else None
@@ -69,14 +66,14 @@ def run_job(
         if name == "progress" and hooks is not None:
             hooks.on_step(int(data["step"]), data.get("total"), dict(data.get("metrics", {})))
 
-    with isolate.Worker(
-        target,
+    with env.worker(
         entrypoint,
         handler=handler,
-        package=env.package,
+        accelerator=accelerator,
+        interpreter=interpreter,
+        extra_env=extra or None,
         expected_version=required,
         supported_versions=version_check,
-        env=variables,
         capture_stderr=True,
         log_label=f"{framework} worker",
     ) as worker:
@@ -157,7 +154,9 @@ def run_cli(
     Returns:
         The native exit status.
     """
-    target = _resolve_target(env, accelerator, interpreter)
+    target: isolate.PreparedEnvironment | isolate.ExternalInterpreter = (
+        isolate.ExternalInterpreter(interpreter) if interpreter is not None else env.prepare(accelerator)
+    )
     variables = {**os.environ, **(extra_env or {})}
     if entrypoint is None:
         return isolate.run_command(target, command, env=variables)
@@ -192,16 +191,6 @@ def visible_devices(device: str) -> dict[str, str]:
         msg = f"{device} is outside CUDA_VISIBLE_DEVICES={mask!r}, which exposes {len(visible)} device(s)."
         raise ValueError(msg)
     return {"CUDA_VISIBLE_DEVICES": visible[int(index)]}
-
-
-def _resolve_target(
-    env: Environment,
-    accelerator: str,
-    interpreter: str | Path | None,
-) -> isolate.PreparedEnvironment | isolate.ExternalInterpreter:
-    if interpreter is not None:
-        return isolate.ExternalInterpreter(interpreter)
-    return prepare_environment(env, accelerator).isolate
 
 
 def _version_predicate(supported: Any) -> Any:  # ruff: ignore[any-type]

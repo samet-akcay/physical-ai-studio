@@ -112,7 +112,7 @@ def test_hardware_detection_reads_pci_vendor_and_display_class(
     add_device("amd-display", vendor="0x1002", class_code="0x030000")
     monkeypatch.setattr(isolate_accelerator, "_command_reports_gpu", Mock(return_value=False))
 
-    assert isolate_accelerator._hardware_accelerators(tmp_path) == {"cuda", "xpu"}
+    assert set(isolate_accelerator._hardware_accelerators(tmp_path)) == {"cuda", "xpu"}
 
 
 def test_worker_lock_and_plugin_metadata_are_the_version_sources(
