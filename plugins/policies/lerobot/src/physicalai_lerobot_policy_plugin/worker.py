@@ -1,0 +1,317 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unified isolated worker handlers for LeRobot training, export, and Tier 2 bundle inference.
+
+Plain Python module executed inside ``envs/default/`` or ``envs/export/`` by
+``physicalai.isolate.Worker`` (or ``physicalai.isolate.run_handler`` for interactive CLI).
+Needs zero imports from ``physicalai``.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import shutil
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+
+    import numpy as np
+    from lerobot.configs.train import TrainPipelineConfig
+
+_NON_METRIC_FIELDS = frozenset({"steps", "samples", "episodes", "epochs"})
+_POLICY_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+# LeRobot trains `reward_model` instead of `policy` when one is set; this engine trains policies only.
+_SUPPORTED_REWARD_MODEL_TYPES: frozenset[str] = frozenset()
+_CHECK_DEVICE_ENV = "PHYSICALAI_LEROBOT_OV_CHECK_DEVICE"
+_ENABLEMENT_OV_PACKAGE = "physicalai_lerobot_policy_plugin._enablements.openvino"
+
+
+def _require_supported_training(config: TrainPipelineConfig) -> None:
+    """Validate the resolved training target after LeRobot's ``validate()`` runs.
+
+    Raises:
+        ValueError: If the resolved reward model is unsupported or policy type is invalid.
+    """
+    reward_model = getattr(config, "reward_model", None)
+    if reward_model is not None:
+        reward_type = getattr(reward_model, "type", None)
+        if not isinstance(reward_type, str) or reward_type not in _SUPPORTED_REWARD_MODEL_TYPES:
+            supported = ", ".join(sorted(_SUPPORTED_REWARD_MODEL_TYPES)) or "none"
+            msg = f"LeRobot reward model {reward_type!r} is not supported; supported reward models: {supported}."
+            raise ValueError(msg)
+        return
+    policy_type = getattr(getattr(config, "policy", None), "type", None)
+    if not isinstance(policy_type, str) or _POLICY_NAME_RE.fullmatch(policy_type.strip()) is None:
+        msg = f"LeRobot policy type must match [a-zA-Z0-9_-]{{1,64}}, got {policy_type!r}."
+        raise ValueError(msg)
+
+
+@contextmanager
+def _capture_config(total_steps: list[int | None]) -> Iterator[list[TrainPipelineConfig]]:
+    from lerobot.configs.train import TrainPipelineConfig  # ruff: ignore[import-outside-top-level]
+
+    original_validate = TrainPipelineConfig.validate
+    configs: list[TrainPipelineConfig] = []
+
+    def capture(config: TrainPipelineConfig) -> None:
+        original_validate(config)
+        _require_supported_training(config)
+        configs.append(config)
+        steps = getattr(config, "steps", None)
+        total_steps[0] = steps if isinstance(steps, int) and not isinstance(steps, bool) else None
+
+    TrainPipelineConfig.validate = capture
+    try:
+        yield configs
+    finally:
+        TrainPipelineConfig.validate = original_validate
+
+
+class _NativeTrainModule(Protocol):
+    update_policy: Callable[..., object]
+
+
+@contextmanager
+def _report_steps(
+    train_module: _NativeTrainModule,
+    ctx: Any,  # ruff: ignore[any-type]  # Worker context injected by physicalai.isolate.
+    total_steps: list[int | None],
+) -> Iterator[None]:
+    original_update = train_module.update_policy
+
+    def report_update(*args: object, **kwargs: object) -> object:
+        tracker = args[0] if args else kwargs.get("tracker")
+        current_step = getattr(tracker, "steps", None)
+        ctx.raise_if_cancelled(current_step if isinstance(current_step, int) else None)
+
+        result = original_update(*args, **kwargs)
+        if not isinstance(result, tuple) or not result:
+            msg = "LeRobot update_policy must return a non-empty tuple."
+            raise TypeError(msg)
+        updated_tracker = result[0]
+        updated_step = getattr(updated_tracker, "steps", None)
+        if not isinstance(updated_step, int):
+            msg = "LeRobot update_policy returned a tracker without an integer 'steps' counter."
+            raise TypeError(msg)
+        step = updated_step + 1
+        ctx.progress(step, total_steps[0], _read_metrics(updated_tracker))
+        ctx.raise_if_cancelled(step)
+        return result
+
+    train_module.update_policy = report_update
+    try:
+        yield
+    finally:
+        train_module.update_policy = original_update
+
+
+def _read_metrics(tracker: object) -> dict[str, float]:
+    to_dict = getattr(tracker, "to_dict", None)
+    if not callable(to_dict):
+        msg = "LeRobot update tracker does not expose to_dict()."
+        raise TypeError(msg)
+    values = to_dict(use_avg=False)
+    if not isinstance(values, dict):
+        msg = "LeRobot tracker to_dict() must return a dictionary."
+        raise TypeError(msg)
+    return {
+        name: float(value)
+        for name, value in values.items()
+        if isinstance(name, str)
+        and name not in _NON_METRIC_FIELDS
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    }
+
+
+def train(
+    ctx: Any,  # ruff: ignore[any-type]  # Worker context injected by physicalai.isolate.
+    argv: Sequence[str],
+) -> dict[str, str | None]:
+    """Execute LeRobot's native ``lerobot-train`` with *argv* and return run paths.
+
+    Returns:
+        Mapping with ``output_dir`` and ``checkpoint`` paths (or ``None``).
+    """
+    from lerobot.scripts import lerobot_train  # ruff: ignore[import-outside-top-level]
+
+    previous_argv = sys.argv
+    sys.argv = ["lerobot-train", *argv]
+    total_steps: list[int | None] = [None]
+    try:
+        with _capture_config(total_steps) as configs:
+            if ctx.hosted:
+                with _report_steps(lerobot_train, ctx, total_steps):
+                    lerobot_train.main()
+            else:
+                # Command-line run: LeRobot's help, exits and errors propagate unchanged.
+                lerobot_train.main()
+    finally:
+        sys.argv = previous_argv
+    config = configs[-1] if configs else None
+    output_dir = getattr(config, "output_dir", None)
+    checkpoint = None
+    if output_dir is not None:
+        candidate = Path(output_dir) / "checkpoints" / "last" / "pretrained_model"
+        if candidate.is_dir():
+            checkpoint = str(candidate)
+    return {"output_dir": str(output_dir) if output_dir is not None else None, "checkpoint": checkpoint}
+
+
+def _stage_openvino_enablement(staging_root: Path, enablement_dir: str | None) -> str | None:
+    """Copy the bundled OpenVINO enablement into its persistent importable package path."""
+    if not enablement_dir:
+        return None
+    source = Path(enablement_dir).expanduser().resolve()
+    if not source.is_dir():
+        msg = f"OpenVINO enablement directory not found: {source}"
+        raise FileNotFoundError(msg)
+    for item in source.rglob("*"):
+        if item.is_symlink():
+            msg = f"OpenVINO enablement contains symbolic link: {item}"
+            raise ValueError(msg)
+    package_parts = _ENABLEMENT_OV_PACKAGE.split(".")
+    parent = staging_root
+    for part in package_parts[:-1]:
+        parent = parent / part
+        parent.mkdir(parents=True, exist_ok=True)
+        (parent / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copytree(source, parent / package_parts[-1])
+    return str(staging_root)
+
+
+def _requested_ov_device(arguments: Sequence[str]) -> str | None:
+    for index, arg in enumerate(arguments):
+        if arg.startswith("--backend.ov_device="):
+            return arg.split("=", 1)[1].strip() or None
+        if arg == "--backend.ov_device" and index + 1 < len(arguments):
+            return arguments[index + 1].strip() or None
+    return None
+
+
+def _needs_openvino_plugin(arguments: Sequence[str]) -> bool:
+    return any(
+        arg == "--backend.type=openvino"
+        or (arg == "--backend.type" and index + 1 < len(arguments) and arguments[index + 1] == "openvino")
+        for index, arg in enumerate(arguments)
+    )
+
+
+def _has_backend_plugin_arg(arguments: Sequence[str]) -> bool:
+    return any(
+        arg == "--backend.discover_packages_path" or arg.startswith("--backend.discover_packages_path=")
+        for arg in arguments
+    )
+
+
+def export(
+    argv: Sequence[str],
+    *,
+    openvino_enablement_dir: str | None = None,
+) -> dict[str, str]:
+    """Execute ``lerobot-export`` inside ``envs/export/`` and return the staged bundle path.
+
+    Returns:
+        Mapping with ``output_dir`` and ``checkpoint`` pointing to the exported bundle.
+    """
+    from lerobot.scripts import lerobot_export  # ruff: ignore[import-outside-top-level]
+    from lerobot.utils import init_logging  # ruff: ignore[import-outside-top-level]
+
+    init_logging()
+    export_args = list(argv)
+    previous_pythonpath = os.environ.get("PYTHONPATH")
+    previous_check_device = os.environ.get(_CHECK_DEVICE_ENV)
+    added_sys_path: str | None = None
+    with tempfile.TemporaryDirectory(prefix="physicalai-lerobot-enablement-") as staging:
+        staged_parent = _stage_openvino_enablement(Path(staging), openvino_enablement_dir)
+        if staged_parent is not None:
+            entries = [staged_parent, *([previous_pythonpath] if previous_pythonpath else [])]
+            os.environ["PYTHONPATH"] = os.pathsep.join(entries)
+            sys.path.insert(0, staged_parent)
+            added_sys_path = staged_parent
+            if _needs_openvino_plugin(export_args) and not _has_backend_plugin_arg(export_args):
+                export_args.append(f"--backend.discover_packages_path={_ENABLEMENT_OV_PACKAGE}")
+        ov_device = _requested_ov_device(export_args)
+        if ov_device is not None:
+            os.environ[_CHECK_DEVICE_ENV] = ov_device
+        try:
+            bundle_dir = lerobot_export.export(export_args)
+        finally:
+            if previous_check_device is None:
+                os.environ.pop(_CHECK_DEVICE_ENV, None)
+            else:
+                os.environ[_CHECK_DEVICE_ENV] = previous_check_device
+            if previous_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = previous_pythonpath
+            if added_sys_path is not None and added_sys_path in sys.path:
+                sys.path.remove(added_sys_path)
+    return {"output_dir": str(bundle_dir), "checkpoint": str(bundle_dir)}
+
+
+class BundlePolicy:
+    """Stateful Tier 2 ``lerobot.bundle.BundleEngine`` handler for ``isolate.Worker``."""
+
+    def __init__(self) -> None:
+        self._engine: Any = None
+
+    def load(self, bundle_dir: str, task: str = "") -> dict[str, Any]:
+        """Load a LeRobot bundle without importing PyTorch and return its I/O metadata."""
+        from lerobot.bundle.engine import BundleEngine  # ruff: ignore[import-outside-top-level]
+        from lerobot.bundle.manifest import Bundle  # ruff: ignore[import-outside-top-level]
+
+        bundle = Bundle.read(Path(bundle_dir).expanduser().resolve())
+        engine = BundleEngine(bundle, task=task)
+        self._engine = engine
+        return {
+            "frame_shapes": {name: list(shape) for name, shape in engine.frame_shapes.items()},
+            "frame_dtypes": dict(engine.frame_dtypes),
+            "action_dim": int(engine.action_dim),
+            "chunk_length": int(engine.chunk_length),
+            "has_history": bool(getattr(engine, "_history", None)),
+            "has_task_tokens": getattr(engine, "_task_encoder", None) is not None,
+            "task": str(engine.task),
+            "torch_loaded": "torch" in sys.modules,
+        }
+
+    def predict_chunk(self, frame: Mapping[str, np.ndarray], task: str | None = None) -> np.ndarray:
+        """Predict an action chunk for *frame*, updating the task prompt when requested."""
+        import numpy as np  # ruff: ignore[import-outside-top-level]
+
+        engine = self._require_engine()
+        if task and task != engine.task:
+            engine.set_task(task)
+        return np.ascontiguousarray(engine.predict_chunk(dict(frame)))
+
+    def get_action(self, frame: Mapping[str, np.ndarray], task: str | None = None) -> np.ndarray:
+        """Predict one action step for a history-bearing policy."""
+        import numpy as np  # ruff: ignore[import-outside-top-level]
+
+        engine = self._require_engine()
+        if task and task != engine.task:
+            engine.set_task(task)
+        action = engine.get_action(dict(frame))
+        if action is None:
+            msg = "BundleEngine.get_action returned None."
+            raise RuntimeError(msg)
+        return np.ascontiguousarray(action)
+
+    def reset(self) -> None:
+        """Reset history and carry state inside the loaded ``BundleEngine``."""
+        self._require_engine().reset()
+
+    def _require_engine(self) -> Any:
+        if self._engine is None:
+            msg = "LeRobot bundle is not loaded. Call load() first."
+            raise RuntimeError(msg)
+        return self._engine

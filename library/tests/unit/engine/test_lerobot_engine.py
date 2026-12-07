@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""LeRobot engine trust boundaries: settings, environment selection and the policy allowlist.
+"""LeRobot engine trust boundaries: settings, unified environment selection, and policy validation.
 
 Training, packaging and loading through a real worker environment are covered by
 ``tests/regression/test_plugin.py``. These tests stop before a worker starts.
@@ -43,17 +43,17 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, list[str]]]
     return calls
 
 
-def test_lerobot_engine_is_discovered_with_native_policies_and_schema() -> None:
+def test_lerobot_engine_is_discovered_with_full_policy_catalog_and_unified_envs() -> None:
     schema = LeRobotEngine.config_schema("act")
 
     assert Engine.get("lerobot") is LeRobotEngine
-    assert {"act", "diffusion"} <= set(LeRobotEngine.policies())
-    assert "groot" not in LeRobotEngine.policies()
+    policies = set(LeRobotEngine.policies())
+    assert {"act", "diffusion", "smolvla", "pi05", "groot", "xvla", "vqbet", "tdmpc"} <= policies
     assert schema["title"] == "TrainPipelineConfig"
     assert schema["properties"]["policy"]["title"] == "ACTConfig"
-    assert [env.name for env in LeRobotEngine.environments()] == ["default", "smolvla", "pi", "molmoact2"]
-    # Families that are not supported yet keep their declared environments.
-    assert LeRobotEngine.environment_for_policy("pi0").name == "pi"
+    assert [env.name for env in LeRobotEngine.environments()] == ["default", "export"]
+    assert LeRobotEngine.environment_for_policy("pi0").name == "default"
+    assert LeRobotEngine.environment_for_policy("groot").name == "default"
 
 
 def test_lerobot_engine_import_does_not_import_training_dependencies() -> None:
@@ -109,24 +109,20 @@ def test_run_reads_nested_or_dotted_settings_and_owns_dataset_output_and_device(
     LeRobotEngine.run(settings, dataset=tmp_path / "data", output_dir=tmp_path / "out", device="auto")
 
     ((environment, device, flags),) = started
-    assert (environment, device) == ("smolvla", "cpu")
+    assert (environment, device) == ("default", "cpu")
     assert {"--dataset.repo_id=local", f"--dataset.root={tmp_path / 'data'}", f"--output_dir={tmp_path / 'out'}"} <= set(flags)
     assert not any("hub/repo" in flag or "wrong" in flag for flag in flags)
 
 
-@pytest.mark.parametrize(
-    ("policy_type", "environment"),
-    [("smolvla", "smolvla"), ("pi05", "pi"), ("act", "default")],
-)
-def test_cli_trains_each_policy_family_in_its_own_environment(
+@pytest.mark.parametrize("policy_type", ["smolvla", "pi05", "act", "groot", "xvla"])
+def test_cli_routes_all_policies_to_unified_default_environment(
     started: list[tuple[str, str, list[str]]],
     policy_type: str,
-    environment: str,
 ) -> None:
     argv = [f"--policy.type={policy_type}", "--policy.device=cpu"]
 
     assert LeRobotEngine.cli(argv) == 0
-    assert started == [(environment, "cpu", argv)]
+    assert started == [("default", "cpu", argv)]
 
 
 def test_cli_reads_policy_type_and_device_from_local_configs(
@@ -146,7 +142,7 @@ def test_cli_reads_policy_type_and_device_from_local_configs(
         [f"--policy.path={checkpoint}", "--policy.type=act", "--policy.device=cpu"],
     ):
         assert LeRobotEngine.cli(argv) == 0
-    assert [call[:2] for call in started] == [("pi", "xpu"), ("smolvla", "xpu"), ("pi", "cpu")]
+    assert [call[:2] for call in started] == [("default", "xpu"), ("default", "xpu"), ("default", "cpu")]
 
 
 def test_cli_reads_the_policy_type_of_a_hub_checkpoint(
@@ -168,14 +164,14 @@ def test_cli_reads_the_policy_type_of_a_hub_checkpoint(
 
     assert LeRobotEngine.cli(["--policy.path=lerobot/smolvla_base", "--policy.device=cpu"]) == 0
     assert downloads == [("lerobot/smolvla_base", "config.json")]
-    assert [call[0] for call in started] == ["smolvla"]
+    assert [call[0] for call in started] == ["default"]
 
 
 def test_cli_rejects_a_hub_checkpoint_whose_type_it_cannot_read(
     started: list[tuple[str, str, list[str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without the policy type it cannot check the policy is supported, so it stops."""
+    """Without the policy type it cannot validate the identifier, so it stops."""
     import huggingface_hub
 
     def unreachable(repo_id: str, filename: str) -> str:
@@ -189,8 +185,8 @@ def test_cli_rejects_a_hub_checkpoint_whose_type_it_cannot_read(
     assert started == []
 
 
-@pytest.mark.parametrize("policy_type", ["pi0", "pi0_fast", "molmoact2", "groot", "wall_x"])
-def test_unsupported_policies_are_rejected_before_a_worker_starts(
+@pytest.mark.parametrize("policy_type", ["../escape", "bad policy", "act;rm"])
+def test_invalid_policy_identifiers_are_rejected_before_a_worker_starts(
     started: list[tuple[str, str, list[str]]],
     policy_type: str,
     tmp_path: Path,
@@ -203,9 +199,9 @@ def test_unsupported_policies_are_rejected_before_a_worker_starts(
         policy = _Policy()
 
         def save_pretrained(self, directory: Path) -> None:
-            pytest.fail("An unsupported policy must not be serialized.")
+            pytest.fail("An invalid policy identifier must not be serialized.")
 
-    match = f"LeRobot policy '{policy_type}' is not supported"
+    match = "LeRobot policy type must match"
     with pytest.raises(ValueError, match=match):
         LeRobotEngine.cli([f"--policy.type={policy_type}", "--policy.device=cpu"])
     with pytest.raises(ValueError, match=match):
@@ -213,23 +209,22 @@ def test_unsupported_policies_are_rejected_before_a_worker_starts(
     with pytest.raises(ValueError, match=match):
         LeRobotEngine.run({"policy": {"type": policy_type}}, dataset=tmp_path, output_dir=tmp_path, device="cpu")
     assert started == []
-    assert policy_type not in LeRobotEngine.policies()
 
 
-def test_policy_path_and_help_cannot_bypass_the_allowlist(
+def test_policy_path_and_help_still_validate_policy_identifier(
     started: list[tuple[str, str, list[str]]],
     tmp_path: Path,
 ) -> None:
-    groot = tmp_path / "groot"
-    groot.mkdir()
-    (groot / "config.json").write_text('{"type": "groot"}', encoding="utf-8")
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "config.json").write_text('{"type": "../escape"}', encoding="utf-8")
 
-    with pytest.raises(ValueError, match="LeRobot policy 'groot' is not supported"):
-        LeRobotEngine.cli(["--policy.type=act", f"--policy.path={groot}", "--policy.device=cpu"])
-    with pytest.raises(ValueError, match="LeRobot policy 'groot' is not supported"):
-        LeRobotEngine.run({"policy": {"type": "act", "path": str(groot)}}, dataset=tmp_path, output_dir=tmp_path, device="cpu")
-    with pytest.raises(ValueError, match="LeRobot policy 'groot' is not supported"):
-        LeRobotEngine.cli(["--job_name", "--help", "--policy.type=groot"])
+    with pytest.raises(ValueError, match="LeRobot policy type must match"):
+        LeRobotEngine.cli(["--policy.type=act", f"--policy.path={bad}", "--policy.device=cpu"])
+    with pytest.raises(ValueError, match="LeRobot policy type must match"):
+        LeRobotEngine.run({"policy": {"type": "act", "path": str(bad)}}, dataset=tmp_path, output_dir=tmp_path, device="cpu")
+    with pytest.raises(ValueError, match="LeRobot policy type must match"):
+        LeRobotEngine.cli(["--job_name", "--help", "--policy.type=../escape"])
     assert started == []
     # Plain help needs no policy type.
     assert LeRobotEngine.cli(["--help"]) == 0

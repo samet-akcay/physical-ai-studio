@@ -57,13 +57,17 @@ model = Engine.load(package)
 
 `Engine.get("lerobot")` returns the class, and `Engine.create("lerobot")` creates an engine instance. `LeRobotEngine.run()` accepts native settings and overrides `dataset.repo_id`, `dataset.root`, `output_dir`, and `policy.device` with its standard inputs. Its `device` argument selects both the LeRobot device and matching worker torch extra; use `device="auto"` for hardware-aware detection.
 
-LeRobot's worker project and lock ship as plugin package data; policy families with their own LeRobot extras (`smolvla`, `pi`, `molmoact2`) are extras of that one project. Runtime isolate synchronizes the project into a cache keyed by its source and Python/extras profile. Engine checks the worker's version handshake (the worker starts training only after the host accepts it), forwards JSON-lines progress, and propagates cancellation; tagged protocol events share stderr while native stdout/stderr are forwarded to the host logger. The managed cancellation listener currently requires POSIX pipe semantics; native CLI passthrough remains platform-native.
+LeRobot's worker projects and locks ship as plugin package data under `envs/default/` (training) and `envs/export/` (OpenVINO and ExecuTorch OpenVINO export). All compatible LeRobot 0.7 policy extras share the single locked `envs/default/` training environment (per accelerator: `cpu`, `cu132`, `xpu`), while `envs/export/` serves both export enablements. Runtime `physicalai.isolate` synchronizes each project into the shared cache keyed by its source and Python/extras profile and records `env.*` labels so `pai engine list` and `pai engine prune` track them (and `pai engine prune` cleans up older per-family environments). Training, export, and Tier 2 ExecuTorch bundle inference all run through a single flat `worker.py` module over `physicalai.isolate.Worker`'s pickle-free `PAI1` protocol (with version handshakes, streaming progress, and cooperative cancellation).
 
 ## Runtime Packages
 
-Exporting a native LeRobot checkpoint creates a Runtime package containing `manifest.json` and the unchanged `pretrained_model/` files under a `.lerobot` artifact directory. The plugin Runtime adapter loads LeRobot's saved pre/postprocessor pipelines, calls `select_action()`, and forwards resets to the policy and processors. It does not delegate LeRobot preprocessing or postprocessing to Studio or Runtime components. Its scope is policies whose inference fits this step-by-step loop and that are on the supported list below; policies that need a different inference loop are out of scope until checked.
+Exporting a LeRobot checkpoint produces a Runtime package under one of three backends:
 
-The plugin supports only LeRobot policy types whose training, packaging and Runtime inference have been checked: ACT, Diffusion, SmolVLA and Pi0.5 (`policy_support.py`). Training, `cli()`, export and the Runtime adapter reject other types before LeRobot builds a model. Training and managed `cli()` runs check the arguments first, and the worker checks again once LeRobot has resolved them, for example a `policy.path` set in a config file. Reward-model training is not supported: LeRobot trains a configured `reward_model` instead of the policy. Several LeRobot 0.7 policies (`fineart_vla`, `gaussian_actor`, `groot`, `pi0_fast`, `wall_x`) and reward models (`reward_classifier`, `robometer`, `topreward`) load remote code without a pinned revision. Before Runtime loads a package, and before export, the adapter checks `policy_preprocessor.json` and `policy_postprocessor.json`: each step must be one of the processor steps the supported policies use, and each state file a `.safetensors` file in the checkpoint. That guard stays until the remote-code path is reviewed and pinned. Optimized export enablements and downstream patch materialization are not included; upstream support comes first, and patch application remains SDL-gated.
+- `native` (default): packages the unchanged `pretrained_model/` files under a `.lerobot` artifact directory. The native Runtime adapter loads LeRobot's saved pre/postprocessor pipelines in-process, calls `select_action()`, and forwards resets to the policy and processors. _(Note: host-side native loading requires any policy-specific optional extras — such as `lerobot[groot]` or `lerobot[pi]` — to be installed in the host environment; exported `openvino` and `executorch_openvino` bundles have no such host dependency.)_
+- `openvino`: compiles the policy inside the isolated `envs/export/` worker to direct OpenVINO IR (`.xml` + `.bin`, with optional NNCF `fp16` / `int8` / `int4` weight compression) inside a dual-compatible `.lerobot-bundle` package. The bundle Runtime adapter executes it in-process using only `openvino`, `numpy`, and `safetensors` (zero PyTorch, zero LeRobot, zero `physicalai.isolate`).
+- `executorch_openvino`: compiles the policy inside `envs/export/` to ExecuTorch `.pte` with the OpenVINO delegate inside a `.lerobot-bundle` package. The bundle Runtime adapter verifies environment provenance with `isolate.require_environment(...)` and runs `worker.py`'s `BundlePolicy` handler through `EXPORT_ENV.worker(...)` (or a user-managed `--interpreter` via `isolate.ExternalInterpreter`), keeping PyTorch out of RAM (`torch_loaded=False`).
+
+The plugin exposes the full LeRobot 0.7 policy catalog across training, `cli()`, native packaging, and bundle export while enforcing structural safety checks (`policy_support.py`): valid policy identifiers, `lerobot.*` processor classes and safe `.safetensors` state files without symlinks or path traversal, strict `export.json` `runtime_imports` allowlisting, and reward-model training rejection. Policy families known to fetch unpinned remote Hugging Face code (`fineart_vla`, `gaussian_actor`, `groot`, `pi0_fast`, `wall_x`) log a warning when selected.
 
 ## Development Checks
 
@@ -72,13 +76,6 @@ The plugin has no lockfile of its own: `library/uv.lock` locks it as an editable
 ```bash
 uv run --project library --extra cu132 --extra tests --extra lerobot \
     pytest library/tests/unit/engine plugins/policies/lerobot/tests
-```
-
-The regression suite trains, exports and loads a tiny ACT through the real worker environment on a committed dataset, on CPU and offline once the environment is prepared:
-
-```bash
-uv run --project library --extra cpu --extra tests --extra lerobot \
-    pytest library/tests/regression -m "regression and integration"
 ```
 
 uv also reads this plugin's `[tool.uv.sources]` when it resolves the library, so its `physicalai` pin must match the ones in `library/pyproject.toml` and `application/backend/pyproject.toml`; move all three together.

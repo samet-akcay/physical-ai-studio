@@ -18,11 +18,11 @@ pytest.importorskip("physicalai_lerobot_policy_plugin", reason="needs the lerobo
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine
 
 
-def _write_native_checkpoint(model_dir: Path) -> None:
+def _write_native_checkpoint(model_dir: Path, policy: str = "act") -> None:
     model_dir.mkdir(parents=True)
-    (model_dir / "config.json").write_text(json.dumps({"type": "act"}), encoding="utf-8")
+    (model_dir / "config.json").write_text(json.dumps({"type": policy}), encoding="utf-8")
     (model_dir / "train_config.json").write_text(
-        json.dumps({"policy": {"type": "act"}, "steps": 1}),
+        json.dumps({"policy": {"type": policy}, "steps": 1}),
         encoding="utf-8",
     )
     (model_dir / "model.safetensors").write_bytes(b"native weights")
@@ -94,14 +94,15 @@ def test_export_rejects_unsafe_policy_directory_component(tmp_path: Path) -> Non
     ("step_overrides", "error"),
     [
         ({"registry_name": "smolvla_new_line_processor"}, None),
-        ({"registry_name": "action_tokenizer_processor"}, "disallowed processor step"),
-        (
-            {"registry_name": None, "class": "lerobot.processor.tokenizer_processor.ActionTokenizerProcessorStep"},
-            "disallowed processor class",
-        ),
+        ({"registry_name": "action_tokenizer_processor"}, None),
+        ({"registry_name": "../bad"}, "invalid processor step name"),
         (
             {"registry_name": None, "class": "lerobot.processor.normalize_processor.NormalizerProcessorStep"},
             None,
+        ),
+        (
+            {"registry_name": None, "class": "os.system"},
+            "disallowed processor class",
         ),
         ({"registry_name": "normalizer_processor", "class": "lerobot.processor.X"}, "not both"),
         ({"state_file": "../outside.safetensors"}, "invalid state file"),
@@ -143,19 +144,15 @@ def test_processor_validation_rejects_symlinks(tmp_path: Path) -> None:
         validate_processor_configs(model_dir)
 
 
-def test_export_rejects_an_incomplete_or_unsupported_checkpoint(tmp_path: Path) -> None:
+def test_export_accepts_newly_unlocked_policy_and_rejects_incomplete_checkpoint(tmp_path: Path) -> None:
     incomplete = tmp_path / "incomplete" / "pretrained_model"
     _write_native_checkpoint(incomplete)
     (incomplete / "policy_postprocessor.json").unlink()
     with pytest.raises(FileNotFoundError, match="missing policy_postprocessor.json"):
         LeRobotEngine.export(incomplete, output_path=tmp_path / "export-incomplete")
-
-    unsupported = tmp_path / "unsupported" / "pretrained_model"
-    _write_native_checkpoint(unsupported)
-    for name in ("config.json", "train_config.json"):
-        path = unsupported / name
-        path.write_text(path.read_text(encoding="utf-8").replace('"act"', '"pi0_fast"'), encoding="utf-8")
-    with pytest.raises(ValueError, match="LeRobot policy 'pi0_fast' is not supported"):
-        LeRobotEngine.export(unsupported, output_path=tmp_path / "export-unsupported")
     assert not (tmp_path / "export-incomplete").exists()
-    assert not (tmp_path / "export-unsupported").exists()
+
+    unlocked = tmp_path / "unlocked" / "pretrained_model"
+    _write_native_checkpoint(unlocked, policy="pi0_fast")
+    pkg = LeRobotEngine.export(unlocked, output_path=tmp_path / "export-unlocked")
+    assert (pkg / "pi0_fast.lerobot" / "pretrained_model" / "config.json").is_file()
