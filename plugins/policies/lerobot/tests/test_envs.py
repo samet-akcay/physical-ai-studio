@@ -5,18 +5,15 @@
 
 from __future__ import annotations
 
-from importlib import resources
-from importlib.metadata import distribution, entry_points
 import subprocess
 import sys
 import tomllib
+from importlib import resources
+from importlib.metadata import distribution, entry_points
 
-import pytest
 from packaging.requirements import Requirement
-
-pytest.importorskip("physicalai_lerobot_policy_plugin", reason="needs the lerobot extra: uv sync --extra lerobot")
-
 from physicalai.engine._environment import locked_version, supported_versions
+
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine
 
 _PLUGIN_DISTRIBUTION = "physicalai-lerobot-policy-plugin"
@@ -37,7 +34,7 @@ def test_lerobot_plugin_owns_engine_and_runtime_adapter_entrypoints() -> None:
     assert len(engine_entries) == 1
     assert engine_entries[0].value == "physicalai_lerobot_policy_plugin.engine:LeRobotEngine"
     assert len(adapter_entries) == 1
-    assert adapter_entries[0].value == "physicalai_lerobot_policy_plugin.inference:register"
+    assert adapter_entries[0].value == "physicalai_lerobot_policy_plugin.runtime:register"
     package = resources.files("physicalai_lerobot_policy_plugin")
     assert (package / "envs" / "default" / "pyproject.toml").is_file()
     assert (package / "envs" / "default" / "uv.lock").is_file()
@@ -56,7 +53,9 @@ def test_worker_project_has_only_locked_framework_dependencies() -> None:
     pyproject = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
     lock_text = (project / "uv.lock").read_text(encoding="utf-8")
     lock = tomllib.loads(lock_text)
-    project_dependencies = {item.split("[", maxsplit=1)[0].split(">", maxsplit=1)[0] for item in pyproject["project"]["dependencies"]}
+    project_dependencies = {
+        item.split("[", maxsplit=1)[0].split(">", maxsplit=1)[0] for item in pyproject["project"]["dependencies"]
+    }
     lock_packages = {package["name"] for package in lock["package"]}
 
     assert {"cpu", "cu132", "xpu"} <= set(pyproject["project"]["optional-dependencies"])
@@ -73,7 +72,9 @@ def test_unified_worker_project_locks_all_policy_family_dependencies() -> None:
     """LeRobot 0.7 shares one non-conflicting dependency pin set across policy families."""
     env = LeRobotEngine.environment_for_policy("pi05")
     project = resources.files("physicalai_lerobot_policy_plugin") / "envs" / "default"
-    lock_packages = {package["name"] for package in tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))["package"]}
+    lock_packages = {
+        package["name"] for package in tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))["package"]
+    }
 
     assert env == LeRobotEngine.env
     assert env.name == "default"
@@ -92,7 +93,7 @@ def test_bundled_worker_projects_declare_default_and_export_locks() -> None:
 
 def test_runtime_registration_import_does_not_load_the_training_engine() -> None:
     code = (
-        "import sys; import physicalai_lerobot_policy_plugin.inference; "
+        "import sys; import physicalai_lerobot_policy_plugin.runtime; "
         "assert not any(name == 'physicalai.engine' or name.startswith('physicalai.engine.') for name in sys.modules); "
         "assert 'lerobot' not in sys.modules and 'torch' not in sys.modules"
     )
@@ -123,9 +124,7 @@ def test_library_lerobot_extra_installs_plugin_train_extra() -> None:
     plugin = distribution(_PLUGIN_DISTRIBUTION)
     plugin_requirements = [Requirement(requirement) for requirement in plugin.requires or []]
     engine_dependency = next(
-        requirement
-        for requirement in plugin_requirements
-        if requirement.name == "physicalai-train"
+        requirement for requirement in plugin_requirements if requirement.name == "physicalai-train"
     )
     assert engine_dependency.marker is not None
     assert engine_dependency.marker.evaluate({"extra": "train"})

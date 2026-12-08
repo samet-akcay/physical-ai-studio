@@ -16,7 +16,7 @@ from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.adapters.registry import adapter_registry
 from physicalai.inference.callbacks.base import Callback
 
-from .policy_support import require_supported_policy, validate_processor_configs
+from physicalai_lerobot_policy_plugin.validation import require_supported_policy, validate_processor_configs
 
 if TYPE_CHECKING:
     from physicalai.inference.model import InferenceModel
@@ -354,3 +354,6 @@ class LeRobotResetCallback(Callback):
         """Reset LeRobot state when Runtime starts a new episode."""
         if self._adapter is not None:
             self._adapter.reset()
+
+
+__all__ = ["LeRobotResetCallback", "LeRobotRuntimeAdapter"]

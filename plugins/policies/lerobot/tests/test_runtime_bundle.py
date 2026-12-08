@@ -9,7 +9,6 @@ import json
 import os
 import subprocess
 import sys
-from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -22,22 +21,21 @@ from physicalai.engine import Engine
 from safetensors.numpy import save_file as save_safetensors
 
 from physicalai_lerobot_policy_plugin import engine as engine_module
-from physicalai_lerobot_policy_plugin import worker as lerobot_worker
-from physicalai_lerobot_policy_plugin.bundle_runtime import (
+from physicalai_lerobot_policy_plugin import envs as envs_module
+from physicalai_lerobot_policy_plugin.engine import LeRobotEngine, LeRobotExportOptions
+from physicalai_lerobot_policy_plugin.engine.packaging import package_lerobot_bundle
+from physicalai_lerobot_policy_plugin.envs import EXPORT_ENV
+from physicalai_lerobot_policy_plugin.runtime.bundle import (
+    ActionTokensSpec,
+    BundleManifest,
     IsolatedBundleExecutor,
     LeRobotBundleAdapter,
-    OpenVINOBundleExecutor,
-    _ActionDecoder,
-    _ActionTokensSpec,
-    _BundleManifest,
     _read_package_metadata,
     _resolve_export_environment,
     _to_bundle_frame,
 )
-from physicalai_lerobot_policy_plugin.engine import LeRobotEngine, LeRobotExportOptions
-from physicalai_lerobot_policy_plugin.environments import EXPORT_ENV
-from physicalai_lerobot_policy_plugin.package import package_lerobot_bundle
-from physicalai_lerobot_policy_plugin.policy_support import require_supported_policy
+from physicalai_lerobot_policy_plugin.runtime.openvino import OpenVINOBundleExecutor, _ActionDecoder
+from physicalai_lerobot_policy_plugin.validation import require_supported_policy
 
 
 def _write_ov_bundle(
@@ -89,7 +87,7 @@ def _write_ov_bundle(
         "format_version": 1,
         "backend": "openvino",
         "runtime": "openvino",
-        "runtime_imports": ["openvino", "physicalai_lerobot_policy_plugin._enablements.openvino.runtime"],
+        "runtime_imports": ["openvino", "physicalai_lerobot_policy_plugin.enablements.openvino.runtime"],
         "programs": {"model": {"file": "model.xml", "data": "model.bin"}},
         "runs": [{"name": "model", "program": "model", "inputs": inputs, "outputs": outputs_names}],
         "action_scale": [1.0, 1.0, 1.0],
@@ -251,7 +249,7 @@ def test_tier3_openvino_adapter_history_carry_noise_reload_ov_config_and_parity_
     adapter.close()
 
     hist_dir = _write_ov_bundle(tmp_path / "raw_hist", with_history=True)
-    hist_ex = OpenVINOBundleExecutor(hist_dir, _BundleManifest.load(hist_dir), device="CPU")
+    hist_ex = OpenVINOBundleExecutor(hist_dir, BundleManifest.load(hist_dir), device="CPU")
     np.testing.assert_allclose(
         hist_ex.get_action({"observation.state": np.array([1.0, 2.0, 3.0], dtype=np.float32)}),
         [2.0, 4.0, 6.0],
@@ -265,7 +263,7 @@ def test_tier3_openvino_adapter_history_carry_noise_reload_ov_config_and_parity_
     )
 
     carry_dir = _write_ov_bundle(tmp_path / "raw_carry", with_carry=True)
-    carry_ex = OpenVINOBundleExecutor(carry_dir, _BundleManifest.load(carry_dir), device="CPU")
+    carry_ex = OpenVINOBundleExecutor(carry_dir, BundleManifest.load(carry_dir), device="CPU")
     frame = {"observation.state": np.array([1.0, 2.0, 3.0], dtype=np.float32)}
     np.testing.assert_allclose(carry_ex.predict_chunk(frame), [[2.0, 4.0, 6.0]], atol=1e-5)
     np.testing.assert_allclose(carry_ex.predict_chunk(frame), [[4.0, 8.0, 12.0]], atol=1e-5)
@@ -281,7 +279,7 @@ def test_tier3_openvino_adapter_history_carry_noise_reload_ov_config_and_parity_
         str(bad_dir / "test.safetensors"),
     )
     with pytest.raises(RuntimeError, match="failed parity check"):
-        OpenVINOBundleExecutor(bad_dir, _BundleManifest.load(bad_dir), device="CPU")
+        OpenVINOBundleExecutor(bad_dir, BundleManifest.load(bad_dir), device="CPU")
 
 
 @pytest.mark.parametrize(
@@ -300,7 +298,7 @@ def test_bundle_manifest_security_and_validation(tmp_path: Path, mutation: dict[
     manifest.update(mutation)
     (bundle / "export.json").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match=match):
-        _BundleManifest.load(bundle)
+        BundleManifest.load(bundle)
 
 
 def test_bundle_packaging_rejects_symlinks(tmp_path: Path) -> None:
@@ -329,9 +327,9 @@ def test_action_decoder_decodes_and_guards_edge_cases(tmp_path: Path) -> None:
         action_dim=2,
     )
     with pytest.raises(ValueError, match="prefix must be non-empty"):
-        _ActionDecoder(tmp_path, _ActionTokensSpec(prefix=(), **base))
+        _ActionDecoder(tmp_path, ActionTokensSpec(prefix=(), **base))
 
-    decoder = _ActionDecoder(tmp_path, _ActionTokensSpec(prefix=(1,), **base))
+    decoder = _ActionDecoder(tmp_path, ActionTokensSpec(prefix=(1,), **base))
     decoded = decoder.decode(np.array([1, 10, 10, 10, 10, 99], dtype=np.int64))
     assert decoded.shape == (2, 2) and np.isfinite(decoded).all()
     with pytest.raises(RuntimeError, match="required action prefix"):
@@ -416,32 +414,16 @@ def test_export_validates_processors_and_pins_hub_snapshots(monkeypatch: pytest.
         LeRobotEngine.export("org/demo", tmp_path / "out_hub_bad", backend="openvino")
 
 
-def test_worker_staging_device_forwarding_and_isolation_boundaries(tmp_path: Path) -> None:
-    with resources.as_file(resources.files("physicalai_lerobot_policy_plugin") / "_enablements" / "openvino") as ov_dir:
-        staged = lerobot_worker._stage_openvino_enablement(tmp_path / "stage", str(ov_dir))
-    assert staged is not None
-    assert (Path(staged) / "physicalai_lerobot_policy_plugin" / "_enablements" / "openvino" / "runtime.py").is_file()
-    assert lerobot_worker._requested_ov_device(["--backend.ov_device=GPU"]) == "GPU"
-    assert lerobot_worker._requested_ov_device(["--backend.ov_device", "NPU"]) == "NPU"
-
-    # Tier 3 bundle_runtime stays free of torch / lerobot / executorch / physicalai.isolate.
+def test_tier3_runtime_imports_stay_free_of_torch_lerobot_and_isolate() -> None:
     tier3_import_check = (
-        "import sys; import physicalai_lerobot_policy_plugin.bundle_runtime, "
-        "physicalai_lerobot_policy_plugin.policy_support, physicalai_lerobot_policy_plugin.inference; "
+        "import sys; import physicalai_lerobot_policy_plugin.runtime, "
+        "physicalai_lerobot_policy_plugin.runtime.bundle, "
+        "physicalai_lerobot_policy_plugin.runtime.openvino, "
+        "physicalai_lerobot_policy_plugin.validation; "
         "assert not ({'torch', 'lerobot', 'executorch', 'physicalai.isolate'} & set(sys.modules))"
     )
     res = subprocess.run([sys.executable, "-c", tier3_import_check], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-
-    # Unified worker.py imports cleanly under python -P without physicalai or torch.
-    with resources.as_file(resources.files("physicalai_lerobot_policy_plugin") / "worker.py") as path:
-        code = (
-            "import importlib.util, sys; "
-            f"s = importlib.util.spec_from_file_location('w', {str(path)!r}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-            "assert not any(k == 'physicalai' or k.startswith('physicalai.') for k in sys.modules); assert 'torch' not in sys.modules"
-        )
-        wres = subprocess.run([sys.executable, "-P", "-c", code], capture_output=True, text=True, check=False)
-        assert wres.returncode == 0, wres.stderr
 
 
 def test_export_environment_provenance_checked_through_isolate() -> None:
@@ -481,9 +463,7 @@ def test_isolated_bundle_executor_uses_isolate_worker_over_pai1(
         ]),
         encoding="utf-8",
     )
-    from physicalai_lerobot_policy_plugin import environments as env_module
-
-    monkeypatch.setattr(env_module, "WORKER_FILE", fake_worker)
+    monkeypatch.setattr(envs_module, "WORKER_FILE", fake_worker)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

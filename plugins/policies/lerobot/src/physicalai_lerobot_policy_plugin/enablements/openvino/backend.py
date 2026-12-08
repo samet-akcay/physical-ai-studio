@@ -33,7 +33,7 @@ class OpenVINOConfig(ExportBackendConfig):
     device: ClassVar[str] = "cpu"
     runtime_imports: ClassVar[tuple[str, ...]] = (
         "openvino",
-        "physicalai_lerobot_policy_plugin._enablements.openvino.runtime",
+        "physicalai_lerobot_policy_plugin.enablements.openvino.runtime",
     )
     runtime_modules: ClassVar[tuple[str, ...]] = ("openvino",)
     packages: ClassVar[tuple[str, ...]] = ("openvino", "nncf")

@@ -31,7 +31,7 @@ _POLICY_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 # LeRobot trains `reward_model` instead of `policy` when one is set; this engine trains policies only.
 _SUPPORTED_REWARD_MODEL_TYPES: frozenset[str] = frozenset()
 _CHECK_DEVICE_ENV = "PHYSICALAI_LEROBOT_OV_CHECK_DEVICE"
-_ENABLEMENT_OV_PACKAGE = "physicalai_lerobot_policy_plugin._enablements.openvino"
+_ENABLEMENT_OV_PACKAGE = "physicalai_lerobot_policy_plugin.enablements.openvino"
 
 
 def _require_supported_training(config: TrainPipelineConfig) -> None:

@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Runtime adapter trust-boundary tests."""
+"""Native LeRobot Runtime adapter trust-boundary tests."""
 
 from __future__ import annotations
 
@@ -12,10 +12,22 @@ import numpy as np
 import pytest
 import torch
 
+from physicalai_lerobot_policy_plugin.runtime import native
+from physicalai_lerobot_policy_plugin.runtime.native import (
+    LeRobotResetCallback,
+    LeRobotRuntimeAdapter,
+    _to_lerobot_batch,  # ruff: ignore[import-private-name]
+)
+
 if TYPE_CHECKING:
     from pathlib import Path
 
-from physicalai_lerobot_policy_plugin.runtime import LeRobotRuntimeAdapter, _to_lerobot_batch  # ruff: ignore[import-private-name]
+
+def test_legacy_reset_callback_reexport_resolves_lazily() -> None:
+    import physicalai_lerobot_policy_plugin.runtime as runtime_pkg
+
+    assert runtime_pkg.LeRobotResetCallback is LeRobotResetCallback
+    assert native.LeRobotResetCallback is LeRobotResetCallback
 
 
 def test_uint8_channel_last_camera_frames_become_unit_float_channel_first() -> None:

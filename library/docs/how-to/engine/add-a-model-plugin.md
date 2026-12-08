@@ -18,26 +18,114 @@ physicalai.inference (Pure atomic runtime: InferenceModel & RemoteInferenceModel
 The LeRobot plugin (`plugins/policies/lerobot`) is a complete example. See
 [Native Framework Engines](../../explanation/policy/engine-and-frameworks.md) for the concepts.
 
+## Plugin Directory Layout
+
+Every policy plugin organizes code around four pillars (plus an optional `enablements/` folder for temporary
+upstream patches or compiler backends). Entry points stay identical whether a plugin starts minimal or grows
+into a full framework integration:
+
+```toml
+[project.entry-points."physicalai.engines"]
+acme = "physicalai_acme_policy_plugin.engine:AcmeEngine"
+
+[project.entry-points."physicalai.inference.adapters"]
+acme = "physicalai_acme_policy_plugin.runtime:register"
+```
+
+### Minimal plugin (single environment, single adapter)
+
+Start flat with four items under `src/<pkg>/`:
+
+```text
+plugins/policies/acme/
+├── README.md
+├── pyproject.toml
+├── src/physicalai_acme_policy_plugin/
+│   ├── __init__.py          # Docstring only (zero imports)
+│   ├── envs/
+│   │   ├── __init__.py      # DEFAULT_ENV (physicalai.isolate only)
+│   │   └── default/
+│   │       ├── pyproject.toml
+│   │       └── uv.lock
+│   ├── engine.py            # AcmeEngine(TrainingEngine) — Studio side (physicalai-train)
+│   ├── runtime.py           # register() + RuntimeAdapter — Robot side (NO physicalai-train)
+│   └── worker.py            # Plain Python handlers: train(), export() (ZERO physicalai imports)
+└── tests/
+    ├── test_engine.py
+    ├── test_runtime.py
+    └── test_worker.py
+```
+
+### Rich plugin (multiple environments, multiple adapters, temporary enablements)
+
+When a plugin grows (for example `plugins/policies/lerobot`), upgrade `engine.py` → `engine/` and
+`runtime.py` → `runtime/` while keeping the exact same entry points and dependency boundaries:
+
+```text
+plugins/policies/lerobot/
+├── README.md
+├── pyproject.toml
+├── src/physicalai_lerobot_policy_plugin/
+│   ├── __init__.py          # Docstring only (zero imports)
+│   ├── envs/                # Locked worker envs (data + physicalai.isolate declarations)
+│   │   ├── __init__.py      # DEFAULT_ENV, EXPORT_ENV, WORKER_FILE
+│   │   ├── default/{pyproject.toml, uv.lock}
+│   │   └── export/{pyproject.toml, uv.lock}
+│   ├── engine/              # Studio side (requires physicalai-train)
+│   │   ├── __init__.py      # LeRobotEngine, LeRobotExportOptions
+│   │   ├── cli.py           # CLI flag parsing, settings flattening, device routing, schema
+│   │   └── packaging.py     # Runtime package creation & manifests
+│   ├── runtime/             # Robot/Runtime side (NO physicalai-train)
+│   │   ├── __init__.py      # register(registry) — zero-cost lazy adapter registration
+│   │   ├── native.py        # Native PyTorch adapter (.lerobot)
+│   │   ├── bundle.py        # Exported bundle adapter & Tier 2 isolated executor
+│   │   └── openvino.py      # Tier 3 torch-free OpenVINO bundle executor
+│   ├── validation.py        # Shared stdlib-only structural/security checks
+│   ├── worker.py            # Isolated subprocess handlers (ZERO physicalai imports)
+│   └── enablements/         # Temporary upstream plugins/patches (delete once upstreamed)
+│       └── openvino/{__init__.py, backend.py, runtime.py}
+└── tests/
+    ├── test_envs.py
+    ├── test_engine.py
+    ├── test_packaging.py
+    ├── test_worker.py
+    ├── test_runtime_native.py
+    └── test_runtime_bundle.py
+```
+
+Dependency rules enforced by this layout:
+
+- `envs/` imports only `physicalai.isolate` (stdlib-only) so both Studio and Runtime can share it.
+- `engine/` (or `engine.py`) owns everything requiring `physicalai-train`.
+- `runtime/` (or `runtime.py`) owns Runtime inference and must never import `physicalai-train` or eagerly load `torch`/`openvino` during `register()`.
+- `worker.py` and `enablements/` have zero `physicalai` imports and run strictly inside isolated worker environments.
+- Every plugin owns its unit tests under `plugins/policies/<name>/tests/`.
+
 ## Minimal pieces
 
-| Piece           | What the plugin writes                                                                                | Shared code it uses                                                                 |
-| --------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Locked env      | `env/pyproject.toml` + `uv.lock` (or a `GitProject` at a commit) declared as an `isolate.Environment` | `physicalai.isolate.Environment` (one canonical `Environment.key()` & cache labels) |
-| Worker handlers | Plain Python functions/classes (`train(ctx, ...)`, `export(...)`, ...) — zero `physicalai` imports    | `physicalai.isolate.Worker` (`PAI1` framing, private `O_CLOEXEC` stdio, checks)     |
-| Engine glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`)                  | `run_worker`, `run_job`, `run_cli`, `visible_devices` from `physicalai.engine`      |
-| Packaging       | `export()`: writes a self-contained Runtime package (OpenVINO IR / ONNX / native) + `manifest.json`   | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`   |
+| Piece           | What the plugin writes                                                                                     | Shared code it uses                                                                 |
+| --------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Locked env      | `envs/__init__.py` + `envs/default/{pyproject.toml, uv.lock}` (or a `GitProject`) as an `Environment`      | `physicalai.isolate.Environment` (one canonical `Environment.key()` & cache labels) |
+| Worker handlers | `worker.py`: plain Python functions/classes (`train(ctx, ...)`, `export(...)`) — zero `physicalai` imports | `physicalai.isolate.Worker` (`PAI1` framing, private `O_CLOEXEC` stdio, checks)     |
+| Engine glue     | `engine.py` (or `engine/`): `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `cli`)    | `run_worker`, `run_job`, `run_cli`, `visible_devices` from `physicalai.engine`      |
+| Runtime adapter | `runtime.py` (or `runtime/`): lazy `register()` + `RuntimeAdapter` (no `physicalai-train` dependency)      | `physicalai.inference.adapters` (`RuntimeAdapter`, `adapter_registry`)              |
+| Packaging       | `export()`: writes a self-contained Runtime package (OpenVINO IR / ONNX / native) + `manifest.json`        | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`   |
 
 ### Locked environment
 
-Declare each environment with `physicalai.isolate.Environment` (stdlib-only, no `physicalai-train` import):
+Declare each environment in `envs/__init__.py` with `physicalai.isolate.Environment` (stdlib-only, no `physicalai-train` import):
 
 ```python
+# src/physicalai_acme_policy_plugin/envs/__init__.py
 from importlib import resources
 
 from physicalai.isolate import BundledProject, Environment, SyncProfile
 
-ENV = Environment(
-    source=BundledProject(resources.files(__package__) / "env"),  # pyproject.toml + uv.lock
+ENVS_ROOT = resources.files(__package__)
+WORKER_FILE = resources.files("physicalai_acme_policy_plugin") / "worker.py"
+
+DEFAULT_ENV = Environment(
+    source=BundledProject(ENVS_ROOT / "default"),  # pyproject.toml + uv.lock
     profiles={"cuda": SyncProfile(python="3.12")},
     name="default",
     owner="acme",
@@ -46,7 +134,8 @@ ENV = Environment(
 )
 ```
 
-Ship `env/` in the wheel with `force-include`, as `plugins/policies/lerobot/pyproject.toml` does.
+Ship `envs/*/pyproject.toml` and `envs/*/uv.lock` in both wheel and sdist using Hatchling `artifacts`, as
+`plugins/policies/lerobot/pyproject.toml` does.
 
 ### Worker handlers (plain Python)
 
@@ -56,7 +145,7 @@ Handlers that declare a `ctx` parameter automatically receive the worker context
 `ctx.raise_if_cancelled(...)`, `ctx.run_subprocess(...)`, `ctx.hosted`, `ctx.project`):
 
 ```python
-# acme_plugin/_worker.py (zero physicalai imports; directly unit-testable)
+# src/physicalai_acme_policy_plugin/worker.py (zero physicalai imports; directly unit-testable)
 def train(ctx, flags: list[str], steps: int, output_dir: str) -> dict[str, str]:
     ctx.run_subprocess(["acme-train", *flags], total=steps)
     return {"output_dir": output_dir, "checkpoint": f"{output_dir}/last"}
@@ -68,34 +157,31 @@ def export_openvino(model_path: str, output_dir: str, precision: str = "fp16") -
     return {"cosine": 0.9999}
 ```
 
-Multi-file workers simply pass a folder as `entrypoint` (e.g. `resources.files(__package__) / "_worker"`) and name
+Multi-file workers simply pass a folder as `entrypoint` (e.g. `resources.files(__package__) / "worker"`) and name
 the module in `handler=` (e.g. `handler="train"`); `isolate.Worker` stages only that folder onto `sys.path`.
 
 ### Training & export glue
 
 ```python
-from importlib import resources
 from pathlib import Path
 
 from physicalai.engine import TrainingEngine, copy_files, run_job, run_worker, staged_package, visible_devices
 from physicalai.inference.manifest import Manifest, MetadataSpec, ModelSpec, PolicySource, PolicySpec
 
-from .environments import ENV
-
-_WORKER = resources.files(__package__) / "_worker.py"
+from .envs import DEFAULT_ENV, WORKER_FILE
 
 
 class AcmeEngine(TrainingEngine):
     framework = "acme"
-    env = ENV
+    env = DEFAULT_ENV
     native_cli = "acme-train"  # `pai train acme ...` runs it with inherited terminal streams
 
     @classmethod
     def run(cls, settings, *, dataset, output_dir, device, hooks=None, interpreter=None):
         flags = [f"--data={dataset}", f"--output={output_dir}", *to_flags(settings)]
         return run_worker(
-            ENV,
-            _WORKER,
+            DEFAULT_ENV,
+            WORKER_FILE,
             kwargs={"flags": flags, "steps": settings["steps"], "output_dir": str(output_dir)},
             device="cuda",
             hooks=hooks,
@@ -109,8 +195,8 @@ class AcmeEngine(TrainingEngine):
         with staged_package(output_path, sources=(checkpoint,)) as package:
             if backend == "openvino":
                 metrics = run_job(
-                    ENV,
-                    _WORKER,
+                    DEFAULT_ENV,
+                    WORKER_FILE,
                     "export_openvino",
                     kwargs={"model_path": str(checkpoint), "output_dir": str(package / "model")},
                 )
@@ -126,7 +212,7 @@ class AcmeEngine(TrainingEngine):
 
 `visible_devices("cuda:N")` returns `CUDA_VISIBLE_DEVICES` for the caller's N-th visible GPU, relative to the
 caller's existing mask. The same `train` handler serves `pai train` when `cli()` calls
-`run_cli(ENV, argv, entrypoint=_WORKER)`: there `ctx.hosted` is false, `ctx.progress()` is a no-op, and
+`run_cli(DEFAULT_ENV, argv, entrypoint=WORKER_FILE)`: there `ctx.hosted` is false, `ctx.progress()` is a no-op, and
 `isolate.run()` hands the terminal foreground to the child so interactive prompts and Ctrl+C work cleanly.
 
 ### Deployment inference

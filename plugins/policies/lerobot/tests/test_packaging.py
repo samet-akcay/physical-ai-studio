@@ -3,19 +3,22 @@
 
 """LeRobot package and loader trust boundaries.
 
-Export, load, actions and reset with a real checkpoint are covered by ``tests/regression/test_plugin.py``.
+Export, load, actions and reset with a real checkpoint are covered by
+``library/tests/regression/test_plugin.py``.
 """
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
-pytest.importorskip("physicalai_lerobot_policy_plugin", reason="needs the lerobot extra: uv sync --extra lerobot")
-
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine
+from physicalai_lerobot_policy_plugin.validation import validate_processor_configs
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _write_native_checkpoint(model_dir: Path, policy: str = "act") -> None:
@@ -116,8 +119,6 @@ def test_processor_configs_are_checked_before_lerobot_loads_them(
     step_overrides: dict[str, object],
     error: str | None,
 ) -> None:
-    from physicalai_lerobot_policy_plugin.policy_support import validate_processor_configs
-
     model_dir = tmp_path / "pretrained_model"
     _write_native_checkpoint(model_dir)
     _write_processors(model_dir, **step_overrides)
@@ -130,8 +131,6 @@ def test_processor_configs_are_checked_before_lerobot_loads_them(
 
 
 def test_processor_validation_rejects_symlinks(tmp_path: Path) -> None:
-    from physicalai_lerobot_policy_plugin.policy_support import validate_processor_configs
-
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"stats")
     model_dir = tmp_path / "pretrained_model"

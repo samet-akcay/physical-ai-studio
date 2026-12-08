@@ -34,7 +34,7 @@
       },
       "callbacks": [
         {
-          "class_path": "physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback"
+          "class_path": "physicalai_lerobot_policy_plugin.runtime.native.LeRobotResetCallback"
         }
       ]
     },

@@ -1,13 +1,12 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Structural validation for LeRobot policy types and saved processor pipelines.
+"""Structural and security validation for LeRobot policy types and processor pipelines.
 
-The plugin unlocks all valid LeRobot policy types across training, native packaging,
-and bundle export while keeping structural safety checks: valid policy identifiers,
-``lerobot.*`` processor namespaces for checkpoints, plain ``.safetensors`` state files
-without symlinks or path traversal, and strict ``export.json`` ``runtime_imports``
-allowlisting.
+Stdlib-only so both Studio (``engine/``) and Runtime (``runtime/``) can enforce the same
+safety checks without importing heavy dependencies: valid policy identifiers, ``lerobot.*``
+processor namespaces for checkpoints, and plain ``.safetensors`` state files without
+symlinks or path traversal.
 """
 
 from __future__ import annotations

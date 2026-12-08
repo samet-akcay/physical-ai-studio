@@ -11,8 +11,8 @@ if TYPE_CHECKING:
     from physicalai.inference.adapters.registry import RuntimeAdapterRegistry
 
 
-_NATIVE_ADAPTER_MODULE = "physicalai_lerobot_policy_plugin.runtime"
-_BUNDLE_ADAPTER_MODULE = "physicalai_lerobot_policy_plugin.bundle_runtime"
+_NATIVE_ADAPTER_MODULE = f"{__name__}.native"
+_BUNDLE_ADAPTER_MODULE = f"{__name__}.bundle"
 
 
 def register(registry: RuntimeAdapterRegistry) -> None:
@@ -31,3 +31,16 @@ def register(registry: RuntimeAdapterRegistry) -> None:
         _BUNDLE_ADAPTER_MODULE,
         extensions=(".lerobot-bundle",),
     )
+
+
+def __getattr__(name: str) -> object:
+    """Lazily resolve ``LeRobotResetCallback`` for manifests created before ``runtime/`` split."""
+    if name == "LeRobotResetCallback":
+        from .native import LeRobotResetCallback  # ruff: ignore[import-outside-top-level]
+
+        return LeRobotResetCallback
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+__all__ = ["register"]

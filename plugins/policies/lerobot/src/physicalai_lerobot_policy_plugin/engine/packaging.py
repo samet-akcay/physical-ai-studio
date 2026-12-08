@@ -11,15 +11,15 @@ from typing import TYPE_CHECKING, Any
 
 from physicalai.engine import copy_files, staged_package
 
-from .policy_support import require_supported_policy, validate_processor_configs
+from physicalai_lerobot_policy_plugin.validation import require_supported_policy, validate_processor_configs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from physicalai.engine import Run
 
-_NATIVE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback"
-_BUNDLE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.bundle_runtime.LeRobotBundleResetCallback"
+_NATIVE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.runtime.native.LeRobotResetCallback"
+_BUNDLE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.runtime.bundle.LeRobotBundleResetCallback"
 _ACTION_CHUNK_TRIMMER = "physicalai.inference.postprocessors.ActionChunkTrimmer"
 
 
@@ -43,8 +43,8 @@ def package_lerobot_checkpoint(source: Run | str | Path, output_dir: Path) -> Pa
         ValueError: If the policy type is not supported, or the model name, source tree, or
             saved processors are unsafe or invalid.
     """
-    native_dir = _native_model_directory(source)
-    policy_name = require_supported_policy(_policy_name(native_dir))
+    native_dir = native_model_directory(source)
+    policy_name = require_supported_policy(policy_name_from_dir(native_dir))
     # Runtime loads these processors; fail here rather than when the package is loaded.
     validate_processor_configs(native_dir)
     with staged_package(output_dir, sources=(native_dir,)) as package_root:
@@ -118,7 +118,7 @@ def package_lerobot_bundle(
     return Path(output_dir).expanduser().resolve()
 
 
-def _native_model_directory(source: Run | str | Path) -> Path:
+def native_model_directory(source: Run | str | Path) -> Path:
     """Resolve a Run, checkpoint, or run directory to its native model folder.
 
     Args:
@@ -172,7 +172,7 @@ def _native_model_directory(source: Run | str | Path) -> Path:
     return resolved_native_dir
 
 
-def _policy_name(native_dir: Path) -> str:
+def policy_name_from_dir(native_dir: Path) -> str:
     """Read and validate LeRobot's native policy type from its JSON config.
 
     Args:
