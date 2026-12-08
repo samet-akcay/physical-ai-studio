@@ -6,6 +6,11 @@
 Uses only ``physicalai.isolate`` so Runtime-only installations (without
 ``physicalai-train``) can prepare and launch the Tier 2 export/ExecuTorch
 environment alongside Studio training and export jobs.
+
+``envs/train/`` (PyPI ``lerobot`` 0.7) and ``envs/export/`` (temporary
+``lerobot-export`` fork) stay separate only while they pin different
+``lerobot`` versions; once ``lerobot-export`` ships upstream, both collapse
+into one ``env/`` project selected via ``SyncProfile(extras=...)``.
 """
 
 from __future__ import annotations
@@ -25,10 +30,10 @@ OPENVINO_ENABLEMENT_DIR = PLUGIN_ROOT / "enablements" / "openvino"
 
 _TRAINING_ACCELERATOR_EXTRAS = {"cpu": "cpu", "cuda": "cu132", "xpu": "xpu"}
 
-DEFAULT_ENV = Environment(
-    source=BundledProject(ENVS_ROOT / "default"),
+TRAIN_ENV = Environment(
+    source=BundledProject(ENVS_ROOT / "train"),
     profiles={accelerator: SyncProfile(extras=(extra,)) for accelerator, extra in _TRAINING_ACCELERATOR_EXTRAS.items()},
-    name="default",
+    name="train",
     owner="lerobot",
     package="lerobot",
     distribution=PLUGIN_DISTRIBUTION,
@@ -44,7 +49,6 @@ EXPORT_ENV = Environment(
 )
 
 __all__ = [
-    "DEFAULT_ENV",
     "ENVS_ROOT",
     "EXPORT_ENV",
     "LEROBOT_EXPORT_UPSTREAM_REF",
@@ -52,5 +56,6 @@ __all__ = [
     "OPENVINO_ENABLEMENT_DIR",
     "PLUGIN_DISTRIBUTION",
     "PLUGIN_ROOT",
+    "TRAIN_ENV",
     "WORKER_FILE",
 ]

@@ -4,6 +4,12 @@ This plugin connects LeRobot's native trainer and policy format to Physical AI. 
 
 ## Install
 
+The plugin's base install stays lightweight (`physicalai`, `numpy`, `openvino`, `safetensors` — zero PyTorch, zero LeRobot, zero `physicalai-train`) so edge robots can load exported Tier 3 OpenVINO `.lerobot-bundle` packages directly:
+
+- **Edge robot (exported OpenVINO bundles):** `uv add physicalai-lerobot-policy-plugin`
+- **Robot running unexported native `.lerobot` checkpoints:** `uv add 'physicalai-lerobot-policy-plugin[native]'`
+- **Studio / training host:** `uv add 'physicalai-lerobot-policy-plugin[train]'` (or via `library/`'s `--extra lerobot`)
+
 For library development, install the host torch variant that matches the machine and the LeRobot engine extra from `library/`:
 
 ```bash
@@ -57,7 +63,7 @@ model = Engine.load(package)
 
 `Engine.get("lerobot")` returns the class, and `Engine.create("lerobot")` creates an engine instance. `LeRobotEngine.run()` accepts native settings and overrides `dataset.repo_id`, `dataset.root`, `output_dir`, and `policy.device` with its standard inputs. Its `device` argument selects both the LeRobot device and matching worker torch extra; use `device="auto"` for hardware-aware detection.
 
-LeRobot's worker projects and locks ship as plugin package data under `envs/default/` (training) and `envs/export/` (OpenVINO and ExecuTorch OpenVINO export). All compatible LeRobot 0.7 policy extras share the single locked `envs/default/` training environment (per accelerator: `cpu`, `cu132`, `xpu`), while `envs/export/` serves both export enablements. Runtime `physicalai.isolate` synchronizes each project into the shared cache keyed by its source and Python/extras profile and records `env.*` labels so `pai engine list` and `pai engine prune` track them (and `pai engine prune` cleans up older per-family environments). Training, export, and Tier 2 ExecuTorch bundle inference all run through a single flat `worker.py` module over `physicalai.isolate.Worker`'s pickle-free `PAI1` protocol (with version handshakes, streaming progress, and cooperative cancellation).
+LeRobot's worker projects and locks ship as plugin package data under `envs/train/` (training) and `envs/export/` (OpenVINO and ExecuTorch OpenVINO export). All compatible LeRobot 0.7 policy extras share the single locked `envs/train/` training environment (per accelerator: `cpu`, `cu132`, `xpu`), while `envs/export/` serves both export enablements. Runtime `physicalai.isolate` synchronizes each project into the shared cache keyed by its source and Python/extras profile and records `env.*` labels so `pai engine list` and `pai engine prune` track them (and `pai engine prune` cleans up older per-family environments). Training, export, and Tier 2 ExecuTorch bundle inference all run through a single flat `worker.py` module over `physicalai.isolate.Worker`'s pickle-free `PAI1` protocol (with version handshakes, streaming progress, and cooperative cancellation).
 
 ## Runtime Packages
 

@@ -3,7 +3,7 @@
 
 """Unified isolated worker handlers for LeRobot training, export, and Tier 2 bundle inference.
 
-Plain Python module executed inside ``envs/default/`` or ``envs/export/`` by
+Plain Python module executed inside ``envs/train/`` or ``envs/export/`` by
 ``physicalai.isolate.Worker`` (or ``physicalai.isolate.run_handler`` for interactive CLI).
 Needs zero imports from ``physicalai``.
 """

@@ -98,7 +98,7 @@ conflicts = [[
 ]]
 
 [options]
-exclude-newer = "2026-11-30T19:19:11.819546517Z"
+exclude-newer = "2026-12-01T09:20:06.768024428Z"
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
@@ -108,7 +108,7 @@ markupsafe = false
 openvino = false
 lightning = false
 executorch = false
-pyrealsense2 = { timestamp = "2026-12-06T19:19:11.819610642Z", span = "P1D" }
+pyrealsense2 = { timestamp = "2026-12-07T09:20:06.768065604Z", span = "P1D" }
 physicalai = false
 
 [manifest]
@@ -3577,27 +3577,33 @@ name = "physicalai-lerobot-policy-plugin"
 version = "0.1.0"
 source = { editable = "../plugins/policies/lerobot" }
 dependencies = [
-    { name = "diffusers" },
-    { name = "lerobot", extra = ["dataset"] },
+    { name = "numpy" },
+    { name = "openvino" },
     { name = "physicalai" },
+    { name = "safetensors" },
 ]
 
 [package.optional-dependencies]
 train = [
+    { name = "diffusers" },
     { name = "lerobot", extra = ["training"] },
     { name = "physicalai-train" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "diffusers", specifier = ">=0.38.0" },
-    { name = "lerobot", extras = ["dataset"], specifier = ">=0.7,<0.8" },
-    { name = "lerobot", extras = ["training"], marker = "extra == 'train'" },
+    { name = "diffusers", marker = "extra == 'native'", specifier = ">=0.38.0" },
+    { name = "diffusers", marker = "extra == 'train'", specifier = ">=0.38.0" },
+    { name = "lerobot", extras = ["dataset"], marker = "extra == 'native'", specifier = ">=0.7,<0.8" },
+    { name = "lerobot", extras = ["training"], marker = "extra == 'train'", specifier = ">=0.7,<0.8" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "openvino", specifier = ">=2025.0" },
     { name = "physicalai", git = "https://github.com/samet-akcay/physicalai.git?rev=979987115854bbf5e7fa3f61dbff5a92312134b4" },
     { name = "physicalai-train", marker = "extra == 'train'", editable = "." },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
+    { name = "safetensors", specifier = ">=0.4.5" },
 ]
-provides-extras = ["train", "tests"]
+provides-extras = ["native", "train", "tests"]
 
 [[package]]
 name = "physicalai-train"

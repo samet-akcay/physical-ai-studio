@@ -81,36 +81,50 @@ def locked_version(env: Environment, project: Path | None = None) -> Version:
 def supported_versions(env: Environment) -> SpecifierSet | None:
     """Read the package version range declared by *env*'s plugin distribution, if any.
 
-    Plugins that depend on a PyPI framework declare their range. Plugins for frameworks
-    pinned by Git commit declare none; their environments are verified by exact lock.
+    Plugins that depend on a PyPI framework declare their range either in base
+    dependencies or consistently across optional extras (for example ``[native]`` and
+    ``[train]`` when the base install stays lightweight for OpenVINO inference). Plugins
+    for frameworks pinned by Git commit declare none; their environments are verified by
+    exact lock.
 
     Returns:
         The declared specifier, or ``None`` when the plugin declares no requirement.
 
     Raises:
-        LookupError: If the plugin declares more than one unmarked requirement on the package.
+        LookupError: If the plugin declares conflicting or duplicate requirements on the package.
     """
     if env.package is None or env.distribution is None:
         return None
     package_name = _normalize_distribution_name(env.package)
-    requirements = []
+    base_requirements: list[SpecifierSet] = []
+    extra_specifiers: set[str] = set()
     for raw_requirement in metadata.requires(env.distribution) or []:
         requirement = Requirement(raw_requirement)
         if _normalize_distribution_name(requirement.name) != package_name:
             continue
-        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
-            continue
-        requirements.append(requirement.specifier)
+        if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
+            base_requirements.append(requirement.specifier)
+        elif str(requirement.specifier):
+            extra_specifiers.add(str(requirement.specifier))
 
-    if not requirements:
+    if base_requirements:
+        if len(base_requirements) != 1:
+            msg = (
+                f"Expected one unmarked {env.package!r} requirement in distribution "
+                f"{env.distribution!r}, found {len(base_requirements)}."
+            )
+            raise LookupError(msg)
+        return SpecifierSet(str(base_requirements[0]))
+
+    if not extra_specifiers:
         return None
-    if len(requirements) != 1:
+    if len(extra_specifiers) != 1:
         msg = (
-            f"Expected one unmarked {env.package!r} requirement in distribution "
-            f"{env.distribution!r}, found {len(requirements)}."
+            f"Expected one consistent {env.package!r} version range across extras in distribution "
+            f"{env.distribution!r}, found {sorted(extra_specifiers)}."
         )
         raise LookupError(msg)
-    return SpecifierSet(str(requirements[0]))
+    return SpecifierSet(next(iter(extra_specifiers)))
 
 
 def prepare(env: Environment, accelerator: str = "auto", *, offline: bool = False) -> Path:

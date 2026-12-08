@@ -68,8 +68,8 @@ plugins/policies/lerobot/
 ├── src/physicalai_lerobot_policy_plugin/
 │   ├── __init__.py          # Docstring only (zero imports)
 │   ├── envs/                # Locked worker envs (data + physicalai.isolate declarations)
-│   │   ├── __init__.py      # DEFAULT_ENV, EXPORT_ENV, WORKER_FILE
-│   │   ├── default/{pyproject.toml, uv.lock}
+│   │   ├── __init__.py      # TRAIN_ENV, EXPORT_ENV, WORKER_FILE
+│   │   ├── train/{pyproject.toml, uv.lock}
 │   │   └── export/{pyproject.toml, uv.lock}
 │   ├── engine/              # Studio side (requires physicalai-train)
 │   │   ├── __init__.py      # LeRobotEngine, LeRobotExportOptions
@@ -95,7 +95,8 @@ plugins/policies/lerobot/
 
 Dependency rules enforced by this layout:
 
-- `envs/` imports only `physicalai.isolate` (stdlib-only) so both Studio and Runtime can share it.
+- Keep the plugin's base `dependencies` in `pyproject.toml` lightweight for edge deployment (e.g. `physicalai`, `numpy`, `openvino`, `safetensors`), and put heavy host frameworks behind optional extras (`[native]` for in-process PyTorch checkpoints, `[train]` for Studio/`physicalai-train`).
+- `envs/` imports only `physicalai.isolate` (stdlib-only) so both Studio and Runtime can share it. Use a single `envs/default/` (selecting roles via `SyncProfile(extras=...)`) when training and export share one framework version; use role-named folders (`envs/train/`, `envs/export/`) when an export enablement temporarily pins a different fork or version.
 - `engine/` (or `engine.py`) owns everything requiring `physicalai-train`.
 - `runtime/` (or `runtime.py`) owns Runtime inference and must never import `physicalai-train` or eagerly load `torch`/`openvino` during `register()`.
 - `worker.py` and `enablements/` have zero `physicalai` imports and run strictly inside isolated worker environments.

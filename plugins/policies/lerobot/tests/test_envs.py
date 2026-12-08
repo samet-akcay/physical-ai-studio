@@ -36,8 +36,8 @@ def test_lerobot_plugin_owns_engine_and_runtime_adapter_entrypoints() -> None:
     assert len(adapter_entries) == 1
     assert adapter_entries[0].value == "physicalai_lerobot_policy_plugin.runtime:register"
     package = resources.files("physicalai_lerobot_policy_plugin")
-    assert (package / "envs" / "default" / "pyproject.toml").is_file()
-    assert (package / "envs" / "default" / "uv.lock").is_file()
+    assert (package / "envs" / "train" / "pyproject.toml").is_file()
+    assert (package / "envs" / "train" / "uv.lock").is_file()
     assert (package / "envs" / "export" / "pyproject.toml").is_file()
     assert (package / "envs" / "export" / "uv.lock").is_file()
 
@@ -49,7 +49,7 @@ def test_worker_lock_is_inside_the_range_declared_by_plugin_metadata() -> None:
 
 
 def test_worker_project_has_only_locked_framework_dependencies() -> None:
-    project = resources.files("physicalai_lerobot_policy_plugin") / "envs" / "default"
+    project = resources.files("physicalai_lerobot_policy_plugin") / "envs" / "train"
     pyproject = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
     lock_text = (project / "uv.lock").read_text(encoding="utf-8")
     lock = tomllib.loads(lock_text)
@@ -71,24 +71,24 @@ def test_worker_project_has_only_locked_framework_dependencies() -> None:
 def test_unified_worker_project_locks_all_policy_family_dependencies() -> None:
     """LeRobot 0.7 shares one non-conflicting dependency pin set across policy families."""
     env = LeRobotEngine.environment_for_policy("pi05")
-    project = resources.files("physicalai_lerobot_policy_plugin") / "envs" / "default"
+    project = resources.files("physicalai_lerobot_policy_plugin") / "envs" / "train"
     lock_packages = {
         package["name"] for package in tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))["package"]
     }
 
     assert env == LeRobotEngine.env
-    assert env.name == "default"
+    assert env.name == "train"
     assert env.for_accelerator("cuda").profile.extras == ("cu132",)
     assert env.for_accelerator("cpu").profile.extras == ("cpu",)
     assert locked_version(env) in supported_versions(env)
     assert {"num2words", "scipy", "peft", "timm", "qwen-vl-utils", "dm-tree"} <= lock_packages
 
 
-def test_bundled_worker_projects_declare_default_and_export_locks() -> None:
+def test_bundled_worker_projects_declare_train_and_export_locks() -> None:
     plugin = resources.files("physicalai_lerobot_policy_plugin")
-    assert (plugin / "envs" / "default" / "uv.lock").is_file()
+    assert (plugin / "envs" / "train" / "uv.lock").is_file()
     assert (plugin / "envs" / "export" / "uv.lock").is_file()
-    assert {env.name for env in LeRobotEngine.environments()} == {"default", "export"}
+    assert {env.name for env in LeRobotEngine.environments()} == {"train", "export"}
 
 
 def test_runtime_registration_import_does_not_load_the_training_engine() -> None:
@@ -123,6 +123,25 @@ def test_library_lerobot_extra_installs_plugin_train_extra() -> None:
 
     plugin = distribution(_PLUGIN_DISTRIBUTION)
     plugin_requirements = [Requirement(requirement) for requirement in plugin.requires or []]
+
+    # Base install stays lightweight for Tier 3 OpenVINO inference: no torch/lerobot/diffusers/physicalai-train.
+    base_names = {
+        requirement.name
+        for requirement in plugin_requirements
+        if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
+    }
+    assert {"physicalai", "numpy", "openvino", "safetensors"} <= base_names
+    assert not ({"lerobot", "torch", "diffusers", "physicalai-train"} & base_names)
+
+    # [native] extra enables in-process PyTorch .lerobot loading without physicalai-train.
+    native_names = {
+        requirement.name
+        for requirement in plugin_requirements
+        if requirement.marker is not None and requirement.marker.evaluate({"extra": "native"})
+    }
+    assert {"lerobot", "diffusers"} <= native_names
+    assert "physicalai-train" not in native_names
+
     engine_dependency = next(
         requirement for requirement in plugin_requirements if requirement.name == "physicalai-train"
     )

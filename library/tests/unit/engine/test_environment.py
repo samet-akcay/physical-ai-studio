@@ -134,6 +134,37 @@ def test_worker_lock_and_plugin_metadata_are_the_version_sources(
     assert not supported.contains("0.7.0")
 
 
+def test_supported_versions_reads_consistent_extra_ranges_for_lightweight_base_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    env = _env_spec(tmp_path / "project")
+    monkeypatch.setattr(
+        _environment.metadata,
+        "requires",
+        lambda distribution: [
+            "openvino>=2025.0",
+            'lerobot[dataset]>=0.7,<0.8; extra == "native"',
+            'lerobot[training]>=0.7,<0.8; extra == "train"',
+        ],
+    )
+    supported = _environment.supported_versions(env)
+    assert supported is not None
+    assert supported.contains("0.7.0")
+    assert not supported.contains("0.8.0")
+
+    monkeypatch.setattr(
+        _environment.metadata,
+        "requires",
+        lambda distribution: [
+            'lerobot[dataset]>=0.7,<0.8; extra == "native"',
+            'lerobot[training]>=0.6,<0.7; extra == "train"',
+        ],
+    )
+    with pytest.raises(LookupError, match="consistent"):
+        _environment.supported_versions(env)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="creating symbolic links may need privileges on Windows")
 def test_bundled_worker_lock_must_be_a_regular_file(tmp_path: Path) -> None:
     env = _env_spec(tmp_path / "project")

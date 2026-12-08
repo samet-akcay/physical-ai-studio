@@ -59,9 +59,9 @@ def test_lerobot_engine_is_discovered_with_full_policy_catalog_and_unified_envs(
     assert {"act", "diffusion", "smolvla", "pi05", "groot", "xvla", "vqbet", "tdmpc"} <= policies
     assert schema["title"] == "TrainPipelineConfig"
     assert schema["properties"]["policy"]["title"] == "ACTConfig"
-    assert [env.name for env in LeRobotEngine.environments()] == ["default", "export"]
-    assert LeRobotEngine.environment_for_policy("pi0").name == "default"
-    assert LeRobotEngine.environment_for_policy("groot").name == "default"
+    assert [env.name for env in LeRobotEngine.environments()] == ["train", "export"]
+    assert LeRobotEngine.environment_for_policy("pi0").name == "train"
+    assert LeRobotEngine.environment_for_policy("groot").name == "train"
 
 
 def test_lerobot_engine_import_does_not_import_training_dependencies() -> None:
@@ -117,7 +117,7 @@ def test_run_reads_nested_or_dotted_settings_and_owns_dataset_output_and_device(
     LeRobotEngine.run(settings, dataset=tmp_path / "data", output_dir=tmp_path / "out", device="auto")
 
     ((environment, device, flags),) = started
-    assert (environment, device) == ("default", "cpu")
+    assert (environment, device) == ("train", "cpu")
     assert {
         "--dataset.repo_id=local",
         f"--dataset.root={tmp_path / 'data'}",
@@ -127,14 +127,14 @@ def test_run_reads_nested_or_dotted_settings_and_owns_dataset_output_and_device(
 
 
 @pytest.mark.parametrize("policy_type", ["smolvla", "pi05", "act", "groot", "xvla"])
-def test_cli_routes_all_policies_to_unified_default_environment(
+def test_cli_routes_all_policies_to_unified_train_environment(
     started: list[tuple[str, str, list[str]]],
     policy_type: str,
 ) -> None:
     argv = [f"--policy.type={policy_type}", "--policy.device=cpu"]
 
     assert LeRobotEngine.cli(argv) == 0
-    assert started == [("default", "cpu", argv)]
+    assert started == [("train", "cpu", argv)]
 
 
 def test_cli_reads_policy_type_and_device_from_local_configs(
@@ -154,14 +154,14 @@ def test_cli_reads_policy_type_and_device_from_local_configs(
         [f"--policy.path={checkpoint}", "--policy.type=act", "--policy.device=cpu"],
     ):
         assert LeRobotEngine.cli(argv) == 0
-    assert [call[:2] for call in started] == [("default", "xpu"), ("default", "xpu"), ("default", "cpu")]
+    assert [call[:2] for call in started] == [("train", "xpu"), ("train", "xpu"), ("train", "cpu")]
 
 
 def test_cli_routes_hub_checkpoint_without_host_network_calls(
     started: list[tuple[str, str, list[str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unified envs/default/ routes Hub checkpoints directly to the worker without host Hub lookups."""
+    """Unified envs/train/ routes Hub checkpoints directly to the worker without host Hub lookups."""
     import huggingface_hub
 
     def fail_download(*args: object, **kwargs: object) -> None:
@@ -171,7 +171,7 @@ def test_cli_routes_hub_checkpoint_without_host_network_calls(
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail_download)
 
     assert LeRobotEngine.cli(["--policy.path=lerobot/smolvla_base", "--policy.device=cpu"]) == 0
-    assert [call[0] for call in started] == ["default"]
+    assert [call[0] for call in started] == ["train"]
 
 
 @pytest.mark.parametrize("policy_type", ["../escape", "bad policy", "act;rm"])
@@ -207,7 +207,7 @@ def test_help_still_validates_explicit_policy_type_and_allows_plain_help(
         LeRobotEngine.cli(["--job_name", "--help", "--policy.type=../escape"])
     assert started == []
     assert LeRobotEngine.cli(["--help"]) == 0
-    assert [call[0] for call in started] == ["default"]
+    assert [call[0] for call in started] == ["train"]
 
 
 def test_reward_model_training_is_rejected_before_a_worker_starts(
@@ -245,4 +245,4 @@ def test_reward_model_training_is_rejected_before_a_worker_starts(
     LeRobotEngine.run(
         {"policy": {"type": "act"}, "reward_model": None}, dataset=tmp_path, output_dir=tmp_path, device="cpu"
     )
-    assert [call[0] for call in started] == ["default"]
+    assert [call[0] for call in started] == ["train"]

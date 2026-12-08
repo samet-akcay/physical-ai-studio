@@ -26,10 +26,10 @@ from physicalai.engine import (
 )
 
 from physicalai_lerobot_policy_plugin.envs import (
-    DEFAULT_ENV,
     EXPORT_ENV,
     LEROBOT_EXPORT_UPSTREAM_REF,
     OPENVINO_ENABLEMENT_DIR,
+    TRAIN_ENV,
     WORKER_FILE,
 )
 from physicalai_lerobot_policy_plugin.validation import require_supported_policy, validate_export_processor_configs
@@ -87,12 +87,12 @@ class LeRobotEngine(TrainingEngine):
     """Run LeRobot's own trainer and exporter in version-locked worker environments.
 
     LeRobot 0.7 unifies all compatible policy extras under one dependency pin set, so
-    every policy shares one locked ``envs/default/`` environment for training and one
+    every policy shares one locked ``envs/train/`` environment for training and one
     unified ``envs/export/`` environment for export.
     """
 
     framework: ClassVar[str] = "lerobot"
-    env: ClassVar[Environment] = DEFAULT_ENV
+    env: ClassVar[Environment] = TRAIN_ENV
     stock_export_formats: ClassVar[tuple[str, ...]] = ("native",)
     native_cli: ClassVar[str | None] = "lerobot-train"
     enablements: ClassVar[tuple[Enablement, ...]] = (
@@ -139,10 +139,10 @@ class LeRobotEngine(TrainingEngine):
 
         policy = getattr(config, "policy", None)
         require_supported_policy(getattr(policy, "type", None))
-        expected_version = host_lerobot_version(DEFAULT_ENV)
+        expected_version = host_lerobot_version(TRAIN_ENV)
         device, worker_accelerator = resolve_worker_device(
             getattr(policy, "device", None),
-            allowed=DEFAULT_ENV.accelerators,
+            allowed=TRAIN_ENV.accelerators,
         )
         with tempfile.TemporaryDirectory(prefix="physicalai-lerobot-config-") as temporary:
             config_dir = Path(temporary)
@@ -152,7 +152,7 @@ class LeRobotEngine(TrainingEngine):
                 msg = "LeRobot TrainPipelineConfig.save_pretrained() did not write train_config.json."
                 raise FileNotFoundError(msg)
             return run_worker(
-                DEFAULT_ENV,
+                TRAIN_ENV,
                 WORKER_FILE,
                 kwargs={"argv": [f"--config_path={config_path}"]},
                 device=device,
@@ -189,8 +189,8 @@ class LeRobotEngine(TrainingEngine):
         options = cli_options(argv)
         if "--policy.type" in options:
             require_supported_policy(options["--policy.type"])
-        _, accelerator = resolve_worker_device(device_from_cli(options), allowed=DEFAULT_ENV.accelerators)
-        return run_cli(DEFAULT_ENV, argv, entrypoint=WORKER_FILE, accelerator=accelerator)
+        _, accelerator = resolve_worker_device(device_from_cli(options), allowed=TRAIN_ENV.accelerators)
+        return run_cli(TRAIN_ENV, argv, entrypoint=WORKER_FILE, accelerator=accelerator)
 
     @classmethod
     def run(
@@ -225,7 +225,7 @@ class LeRobotEngine(TrainingEngine):
         requested_device = (
             configured_device if device.strip().lower() == "auto" and configured_device is not None else device
         )
-        resolved_device, accelerator = resolve_worker_device(requested_device, allowed=DEFAULT_ENV.accelerators)
+        resolved_device, accelerator = resolve_worker_device(requested_device, allowed=TRAIN_ENV.accelerators)
         flattened.update(
             {
                 "dataset.repo_id": "local",
@@ -236,7 +236,7 @@ class LeRobotEngine(TrainingEngine):
         )
         flags = [f"--{name}={native_value(value)}" for name, value in flattened.items()]
         return run_worker(
-            DEFAULT_ENV,
+            TRAIN_ENV,
             WORKER_FILE,
             kwargs={"argv": flags},
             device=resolved_device,
