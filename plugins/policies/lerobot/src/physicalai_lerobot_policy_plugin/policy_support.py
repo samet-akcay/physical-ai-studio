@@ -55,18 +55,6 @@ def require_supported_policy(policy_type: object) -> str:
     return normalized
 
 
-def require_exportable_policy(policy_type: object) -> str:
-    """Validate *policy_type* syntax for bundle export without restricting policy families.
-
-    Returns:
-        The validated policy type.
-
-    Raises:
-        ValueError: If *policy_type* is missing or not a valid policy identifier.
-    """
-    return require_supported_policy(policy_type)
-
-
 def validate_export_processor_configs(
     model_dir: Path,
     *,

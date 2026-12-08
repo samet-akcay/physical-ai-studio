@@ -30,6 +30,7 @@ import numpy as np
 from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.adapters.registry import adapter_registry
 from physicalai.inference.callbacks.base import Callback
+from physicalai.inference.utils import contained_path
 from safetensors.numpy import load_file as load_safetensors
 
 if TYPE_CHECKING:
@@ -95,19 +96,7 @@ def _is_char_kind(character: str, kind: str) -> bool:
 def _validate_relative_bundle_path(bundle_dir: Path, name: str | None) -> Path | None:
     if name is None:
         return None
-    relative = Path(name)
-    if relative.anchor or ".." in relative.parts or not relative.parts:
-        msg = f"Bundle manifest references a file outside the bundle folder: {name!r}."
-        raise ValueError(msg)
-    candidate = bundle_dir / relative
-    if candidate.is_symlink():
-        msg = f"Bundle file cannot be a symbolic link: {name!r}."
-        raise ValueError(msg)
-    resolved = candidate.resolve(strict=True)
-    if not resolved.is_relative_to(bundle_dir):
-        msg = f"Bundle file escapes the bundle folder: {name!r}."
-        raise ValueError(msg)
-    return resolved
+    return contained_path(bundle_dir, name, kind="file", allow_symlinks=False)
 
 
 @dataclass(frozen=True)
@@ -443,8 +432,18 @@ class _ActionDecoder:
 class _CompiledOVProgram:
     """One compiled OpenVINO IR part for Tier 3 bundle execution."""
 
-    def __init__(self, core: Any, path: Path, device: str) -> None:
-        self._compiled = core.compile_model(str(path), device)
+    def __init__(
+        self,
+        core: Any,
+        path: Path,
+        device: str,
+        ov_config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._compiled = (
+            core.compile_model(str(path), device, dict(ov_config))
+            if ov_config
+            else core.compile_model(str(path), device)
+        )
         self._input_dtypes = [port.get_element_type().to_dtype() for port in self._compiled.inputs]
         self._outputs = list(self._compiled.outputs)
 
@@ -483,6 +482,7 @@ class OpenVINOBundleExecutor:
         *,
         device: str = "CPU",
         cache_dir: str | Path | None = None,
+        ov_config: Mapping[str, Any] | None = None,
         task: str = "",
         verify: bool = True,
     ) -> None:
@@ -541,7 +541,8 @@ class OpenVINOBundleExecutor:
             core.set_property({"CACHE_DIR": str(resolved_cache)})
 
         self._programs = {
-            name: _CompiledOVProgram(core, bundle_dir / files.file, device) for name, files in manifest.programs.items()
+            name: _CompiledOVProgram(core, bundle_dir / files.file, device, ov_config=ov_config)
+            for name, files in manifest.programs.items()
         }
 
         if verify:
@@ -715,9 +716,6 @@ def _resolve_export_environment(metadata: Mapping[str, Any]) -> isolate.Environm
     record = metadata.get("environment")
     if isinstance(record, Mapping):
         return isolate.require_environment(record, (EXPORT_ENV,))
-    legacy_key = metadata.get("worker_env_key")
-    if isinstance(legacy_key, str):
-        return isolate.require_environment({"name": "export", "key": legacy_key}, (EXPORT_ENV,))
     return EXPORT_ENV
 
 
@@ -732,19 +730,20 @@ class IsolatedBundleExecutor:
         interpreter: str | Path | None = None,
         offline: bool = False,
     ) -> None:
-        from .environments import EXPORT_ENV, worker_resource  # ruff: ignore[import-outside-top-level]
+        from .environments import EXPORT_ENV, WORKER_FILE  # ruff: ignore[import-outside-top-level]
 
         self._worker: isolate.Worker | None = None
         self.torch_loaded: bool | None = None
 
         env = EXPORT_ENV if interpreter is not None else _resolve_export_environment(_read_package_metadata(bundle_dir))
         worker = env.worker(
-            worker_resource(),
+            WORKER_FILE,
             handler="BundlePolicy",
             accelerator="cpu",
             interpreter=interpreter,
             offline=offline,
-            capture_stderr=False,
+            capture_stderr=True,
+            log_label="lerobot-bundle",
         )
         try:
             ready = worker.call("load", bundle_dir=str(bundle_dir), task=task)
@@ -800,6 +799,7 @@ class LeRobotBundleAdapter(RuntimeAdapter):
         device: str = "CPU",
         *,
         cache_dir: str | Path | None = None,
+        ov_config: Mapping[str, Any] | None = None,
         verify: bool = True,
         task: str = "",
         interpreter: str | Path | None = None,
@@ -807,6 +807,7 @@ class LeRobotBundleAdapter(RuntimeAdapter):
     ) -> None:
         super().__init__(device=device)
         self._cache_dir = cache_dir
+        self._ov_config = dict(ov_config) if ov_config is not None else None
         self._verify = verify
         self._task = task
         self._interpreter = interpreter
@@ -821,18 +822,19 @@ class LeRobotBundleAdapter(RuntimeAdapter):
     def load(self, model_path: Path | str) -> None:
         bundle_dir = _resolve_bundle_directory(Path(model_path).expanduser())
         manifest = _BundleManifest.load(bundle_dir)
-        self._bundle_runtime = manifest.runtime
+        executor: _BundleExecutor
         if manifest.runtime == "openvino":
-            self._executor = OpenVINOBundleExecutor(
+            executor = OpenVINOBundleExecutor(
                 bundle_dir,
                 manifest,
                 device=_normalize_ov_device(self.device),
                 cache_dir=self._cache_dir,
+                ov_config=self._ov_config,
                 task=self._task,
                 verify=self._verify,
             )
         elif manifest.runtime == "executorch":
-            self._executor = IsolatedBundleExecutor(
+            executor = IsolatedBundleExecutor(
                 bundle_dir,
                 task=self._task,
                 interpreter=self._interpreter,
@@ -841,6 +843,10 @@ class LeRobotBundleAdapter(RuntimeAdapter):
         else:
             msg = f"Unsupported LeRobot bundle runtime {manifest.runtime!r}."
             raise ValueError(msg)
+        if self._executor is not None:
+            self._executor.close()
+        self._executor = executor
+        self._bundle_runtime = manifest.runtime
 
     def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
         if self._executor is None:

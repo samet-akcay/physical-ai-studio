@@ -110,7 +110,11 @@ def test_run_reads_nested_or_dotted_settings_and_owns_dataset_output_and_device(
 
     ((environment, device, flags),) = started
     assert (environment, device) == ("default", "cpu")
-    assert {"--dataset.repo_id=local", f"--dataset.root={tmp_path / 'data'}", f"--output_dir={tmp_path / 'out'}"} <= set(flags)
+    assert {
+        "--dataset.repo_id=local",
+        f"--dataset.root={tmp_path / 'data'}",
+        f"--output_dir={tmp_path / 'out'}",
+    } <= set(flags)
     assert not any("hub/repo" in flag or "wrong" in flag for flag in flags)
 
 
@@ -145,44 +149,21 @@ def test_cli_reads_policy_type_and_device_from_local_configs(
     assert [call[:2] for call in started] == [("default", "xpu"), ("default", "xpu"), ("default", "cpu")]
 
 
-def test_cli_reads_the_policy_type_of_a_hub_checkpoint(
+def test_cli_routes_hub_checkpoint_without_host_network_calls(
     started: list[tuple[str, str, list[str]]],
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
+    """Unified envs/default/ routes Hub checkpoints directly to the worker without host Hub lookups."""
     import huggingface_hub
 
-    config = tmp_path / "config.json"
-    config.write_text('{"type": "smolvla"}', encoding="utf-8")
-    downloads: list[tuple[str, str]] = []
+    def fail_download(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        pytest.fail("Host must not call hf_hub_download during cli().")
 
-    def fake_download(repo_id: str, filename: str) -> str:
-        downloads.append((repo_id, filename))
-        return str(config)
-
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail_download)
 
     assert LeRobotEngine.cli(["--policy.path=lerobot/smolvla_base", "--policy.device=cpu"]) == 0
-    assert downloads == [("lerobot/smolvla_base", "config.json")]
     assert [call[0] for call in started] == ["default"]
-
-
-def test_cli_rejects_a_hub_checkpoint_whose_type_it_cannot_read(
-    started: list[tuple[str, str, list[str]]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without the policy type it cannot validate the identifier, so it stops."""
-    import huggingface_hub
-
-    def unreachable(repo_id: str, filename: str) -> str:
-        msg = f"offline: {repo_id}/{filename}"
-        raise OSError(msg)
-
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
-
-    with pytest.raises(ValueError, match="Cannot determine the LeRobot policy type"):
-        LeRobotEngine.cli(["--policy.path=lerobot/smolvla_base", "--policy.device=cpu"])
-    assert started == []
 
 
 @pytest.mark.parametrize("policy_type", ["../escape", "bad policy", "act;rm"])
@@ -211,22 +192,12 @@ def test_invalid_policy_identifiers_are_rejected_before_a_worker_starts(
     assert started == []
 
 
-def test_policy_path_and_help_still_validate_policy_identifier(
+def test_help_still_validates_explicit_policy_type_and_allows_plain_help(
     started: list[tuple[str, str, list[str]]],
-    tmp_path: Path,
 ) -> None:
-    bad = tmp_path / "bad"
-    bad.mkdir()
-    (bad / "config.json").write_text('{"type": "../escape"}', encoding="utf-8")
-
-    with pytest.raises(ValueError, match="LeRobot policy type must match"):
-        LeRobotEngine.cli(["--policy.type=act", f"--policy.path={bad}", "--policy.device=cpu"])
-    with pytest.raises(ValueError, match="LeRobot policy type must match"):
-        LeRobotEngine.run({"policy": {"type": "act", "path": str(bad)}}, dataset=tmp_path, output_dir=tmp_path, device="cpu")
     with pytest.raises(ValueError, match="LeRobot policy type must match"):
         LeRobotEngine.cli(["--job_name", "--help", "--policy.type=../escape"])
     assert started == []
-    # Plain help needs no policy type.
     assert LeRobotEngine.cli(["--help"]) == 0
     assert [call[0] for call in started] == ["default"]
 
@@ -263,5 +234,7 @@ def test_reward_model_training_is_rejected_before_a_worker_starts(
     assert started == []
 
     # A schema-driven form may send an unset reward model; that still trains the policy.
-    LeRobotEngine.run({"policy": {"type": "act"}, "reward_model": None}, dataset=tmp_path, output_dir=tmp_path, device="cpu")
+    LeRobotEngine.run(
+        {"policy": {"type": "act"}, "reward_model": None}, dataset=tmp_path, output_dir=tmp_path, device="cpu"
+    )
     assert [call[0] for call in started] == ["default"]

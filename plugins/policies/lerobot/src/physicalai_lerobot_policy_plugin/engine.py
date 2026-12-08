@@ -6,14 +6,12 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module, metadata, resources  # nosemgrep  # Python 3.10+ only.
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from packaging.version import Version
@@ -36,28 +34,21 @@ from .environments import (
     DEFAULT_ENV,
     EXPORT_ENV,
     LEROBOT_EXPORT_UPSTREAM_REF,
-    openvino_enablement_resource,
-    worker_resource,
+    OPENVINO_ENABLEMENT_DIR,
+    WORKER_FILE,
 )
-from .policy_support import (
-    require_exportable_policy,
-    require_supported_policy,
-    validate_export_processor_configs,
-)
+from .policy_support import require_supported_policy, validate_export_processor_configs
 
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
 
-_POLICY_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _SETTING_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*")
 _MAX_SETTING_DEPTH = 10
 _HUB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 # LeRobot trains `reward_model` instead of `policy` when one is set; the worker also checks this.
 _REWARD_MODEL_UNSUPPORTED = "LeRobot reward-model training is not supported; set only `policy` options."
 _EXPORT_BACKENDS = frozenset({"native", "openvino", "executorch_openvino"})
-_WORKER = worker_resource()
-
-logger = logging.getLogger(__name__)
+_CLI_OPTIONS = ("--policy.device", "--policy.type", "--policy.path", "--config_path")
 
 
 @dataclass(frozen=True)
@@ -99,7 +90,6 @@ class LeRobotEngine(TrainingEngine):
 
     framework: ClassVar[str] = "lerobot"
     env: ClassVar[Environment] = DEFAULT_ENV
-    policy_envs: ClassVar[Mapping[str, Environment]] = MappingProxyType({})
     stock_export_formats: ClassVar[tuple[str, ...]] = ("native",)
     native_cli: ClassVar[str | None] = "lerobot-train"
     enablements: ClassVar[tuple[Enablement, ...]] = (
@@ -134,7 +124,7 @@ class LeRobotEngine(TrainingEngine):
         Raises:
             FileNotFoundError: If config serialization does not write ``train_config.json``.
             TypeError: If *config* is not a native serializable LeRobot config.
-            ValueError: If *config* trains a reward model or an unsupported policy, or the native
+            ValueError: If *config* trains a reward model or invalid policy, or the native
                 device is unsupported by the worker environment.
         """
         save_pretrained = getattr(config, "save_pretrained", None)
@@ -145,11 +135,12 @@ class LeRobotEngine(TrainingEngine):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
 
         policy = getattr(config, "policy", None)
-        policy_type = require_supported_policy(getattr(policy, "type", None))
-        env = self.environment_for_policy(policy_type)
-        expected_version = _host_lerobot_version(env)
-        configured_device = getattr(policy, "device", None)
-        device, worker_accelerator = _resolve_worker_device(configured_device, allowed=env.accelerators)
+        require_supported_policy(getattr(policy, "type", None))
+        expected_version = _host_lerobot_version(DEFAULT_ENV)
+        device, worker_accelerator = _resolve_worker_device(
+            getattr(policy, "device", None),
+            allowed=DEFAULT_ENV.accelerators,
+        )
         with tempfile.TemporaryDirectory(prefix="physicalai-lerobot-config-") as temporary:
             config_dir = Path(temporary)
             save_pretrained(config_dir)
@@ -158,8 +149,8 @@ class LeRobotEngine(TrainingEngine):
                 msg = "LeRobot TrainPipelineConfig.save_pretrained() did not write train_config.json."
                 raise FileNotFoundError(msg)
             return run_worker(
-                env,
-                _WORKER,
+                DEFAULT_ENV,
+                WORKER_FILE,
                 kwargs={"argv": [f"--config_path={config_path}"]},
                 device=device,
                 hooks=hooks,
@@ -177,27 +168,26 @@ class LeRobotEngine(TrainingEngine):
     ) -> int:
         """Run ``lerobot-train`` with inherited standard streams and its exact exit code.
 
-        In a managed environment the command runs through the plugin's worker script, which
-        rejects an unsupported policy or reward model once LeRobot has resolved its command
-        line and config file. A user-managed *interpreter* runs ``lerobot-train`` as given.
+        In a managed environment the command runs through ``worker.py``, which validates the
+        resolved policy identifier and rejects reward models once LeRobot parses its CLI and
+        config files. A user-managed *interpreter* runs ``lerobot-train`` as given.
 
         Returns:
             The native command's exit status.
 
         Raises:
-            ValueError: If the command line sets a reward model or an unsupported policy, or the
-                native device has no matching worker extra.
+            ValueError: If the command line sets a reward model, an invalid policy identifier,
+                or a device with no matching worker profile.
         """
         if interpreter is not None:
             return super().cli(argv, interpreter=interpreter)
         if any(argument.startswith("--reward_model.") for argument in argv):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
-        policy_type = _policy_type_from_cli(argv)
-        if policy_type is not None or not _asks_for_help(argv):
-            require_supported_policy(policy_type)
-        env = cls.environment_for_policy(policy_type)
-        _, accelerator = _resolve_worker_device(_device_from_cli(argv), allowed=env.accelerators)
-        return run_cli(env, argv, entrypoint=_WORKER, accelerator=accelerator)
+        options = _cli_options(argv)
+        if "--policy.type" in options:
+            require_supported_policy(options["--policy.type"])
+        _, accelerator = _resolve_worker_device(_device_from_cli(options), allowed=DEFAULT_ENV.accelerators)
+        return run_cli(DEFAULT_ENV, argv, entrypoint=WORKER_FILE, accelerator=accelerator)
 
     @classmethod
     def run(
@@ -216,13 +206,9 @@ class LeRobotEngine(TrainingEngine):
             Native run output and checkpoint paths.
 
         Raises:
-            RuntimeError: If the engine does not declare a worker environment.
-            ValueError: If the settings set a reward model or an unsupported policy, or the
-                selected native device is unsupported.
+            ValueError: If the settings set a reward model, an invalid policy identifier, or
+                an unsupported device.
         """
-        if cls.env is None:
-            msg = "LeRobotEngine requires a worker environment."
-            raise RuntimeError(msg)
         flattened: dict[str, object] = {}
         _flatten_settings(settings, "", flattened)
         if any(
@@ -230,12 +216,13 @@ class LeRobotEngine(TrainingEngine):
             for name, value in flattened.items()
         ):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
-        env = cls.environment_for_policy(require_supported_policy(_settings_policy_type(flattened)))
+        if "policy.type" in flattened:
+            require_supported_policy(flattened["policy.type"])
         settings_device = _settings_device(flattened)
         requested_device = (
             settings_device if device.strip().lower() == "auto" and settings_device is not None else device
         )
-        resolved_device, accelerator = _resolve_worker_device(requested_device, allowed=env.accelerators)
+        resolved_device, accelerator = _resolve_worker_device(requested_device, allowed=DEFAULT_ENV.accelerators)
         flattened.update(
             {
                 "dataset.repo_id": "local",
@@ -246,8 +233,8 @@ class LeRobotEngine(TrainingEngine):
         )
         flags = [f"--{name}={_native_value(value)}" for name, value in flattened.items()]
         return run_worker(
-            env,
-            _WORKER,
+            DEFAULT_ENV,
+            WORKER_FILE,
             kwargs={"argv": flags},
             device=resolved_device,
             hooks=hooks,
@@ -333,7 +320,7 @@ class LeRobotEngine(TrainingEngine):
         from .package import package_lerobot_bundle  # ruff: ignore[import-outside-top-level]
 
         policy_source, policy_type = _resolve_export_source(source, revision=options.revision)
-        validated_policy = require_exportable_policy(policy_type)
+        validated_policy = require_supported_policy(policy_type)
 
         output_candidate = output_path.expanduser()
         if output_candidate.exists() or output_candidate.is_symlink():
@@ -351,10 +338,10 @@ class LeRobotEngine(TrainingEngine):
                 options=options,
             )
             if backend == "openvino":
-                with resources.as_file(openvino_enablement_resource()) as ov_dir:
+                with resources.as_file(OPENVINO_ENABLEMENT_DIR) as ov_dir:
                     run_job(
                         EXPORT_ENV,
-                        _WORKER,
+                        WORKER_FILE,
                         "export",
                         kwargs={"argv": export_args, "openvino_enablement_dir": str(ov_dir)},
                         device="cpu",
@@ -364,7 +351,7 @@ class LeRobotEngine(TrainingEngine):
             else:
                 run_job(
                     EXPORT_ENV,
-                    _WORKER,
+                    WORKER_FILE,
                     "export",
                     kwargs={"argv": export_args},
                     device="cpu",
@@ -403,23 +390,21 @@ class LeRobotEngine(TrainingEngine):
         Raises:
             ValueError: If *policy* is invalid or not enabled by this plugin.
         """
-        if not isinstance(policy, str) or _POLICY_NAME_RE.fullmatch(policy) is None:
-            msg = f"Invalid LeRobot policy name {policy!r}."
-            raise ValueError(msg)
-        if policy not in cls.policies():
+        normalized = require_supported_policy(policy)
+        if normalized not in cls.policies():
             msg = f"LeRobot policy {policy!r} is not enabled by this plugin."
             raise ValueError(msg)
 
         from lerobot.configs.policies import PreTrainedConfig  # ruff: ignore[import-outside-top-level]
         from lerobot.configs.train import TrainPipelineConfig  # ruff: ignore[import-outside-top-level]
 
-        policy_config = PreTrainedConfig.get_choice_class(policy)
+        policy_config = PreTrainedConfig.get_choice_class(normalized)
         schema = _dataclass_json_schema(TrainPipelineConfig)
         schema["properties"]["policy"] = _dataclass_json_schema(policy_config)
         return schema
 
 
-def _resolve_export_source(source: Run | str | Path, *, revision: str | None = None) -> tuple[str, str | None]:
+def _resolve_export_source(source: Run | str | Path, *, revision: str | None = None) -> tuple[str, str]:
     """Resolve and validate an export source (Run, local path, or HF Hub repo_id).
 
     Hub sources are pinned to a concrete local snapshot via ``huggingface_hub.snapshot_download``
@@ -434,8 +419,7 @@ def _resolve_export_source(source: Run | str | Path, *, revision: str | None = N
         from huggingface_hub import snapshot_download  # ruff: ignore[import-outside-top-level]
 
         snapshot_dir = Path(snapshot_download(repo_id=source, revision=revision)).resolve(strict=True)
-        # Hub snapshots link files into <repo_cache>/blobs/<hash> (which may itself link into
-        # the shared <hub_cache>/blobs/ store); allow links only inside that HF Hub cache root.
+        # Hub snapshots link files into <repo_cache>/blobs/<hash>; allow links only inside that cache root.
         cache_root = snapshot_dir.parent.parent.parent if snapshot_dir.parent.name == "snapshots" else None
         validate_export_processor_configs(snapshot_dir, allowed_symlink_root=cache_root)
         return str(snapshot_dir), _policy_name(snapshot_dir)
@@ -463,8 +447,7 @@ def _build_export_cli_args(
     if options.dataset:
         dataset_path = Path(options.dataset).expanduser()
         if dataset_path.exists():
-            args.append("--dataset.repo_id=local")
-            args.append(f"--dataset.root={dataset_path.resolve()}")
+            args.extend(["--dataset.repo_id=local", f"--dataset.root={dataset_path.resolve()}"])
         else:
             args.append(f"--dataset.repo_id={options.dataset}")
     if options.dtype is not None:
@@ -485,14 +468,12 @@ def _dataclass_json_schema(config_type: type) -> dict[str, Any]:
 
     LeRobot configs have ``torch.dtype`` fields (``policy.dtype`` and the FSDP mixed-precision
     dtypes), which pydantic cannot describe. The CLI takes them as dtype names such as
-    ``bfloat16``, so the schema describes them as strings. Arbitrary types are allowed only while
-    this schema is built: the config is set on the class and removed again, and nested
-    dataclasses inherit it.
+    ``bfloat16``, so the schema describes them as strings.
 
     Returns:
         The JSON schema of *config_type*.
     """
-    import torch  # ruff: ignore[import-outside-top-level]  # Already loaded by LeRobot's config modules.
+    import torch  # ruff: ignore[import-outside-top-level]
     from pydantic import ConfigDict, TypeAdapter  # ruff: ignore[import-outside-top-level]
     from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue  # ruff: ignore[import-outside-top-level]
     from pydantic_core import core_schema  # ruff: ignore[import-outside-top-level]
@@ -560,11 +541,9 @@ def _native_value(value: object) -> str:
 def _resolve_worker_device(device: object, *, allowed: tuple[str, ...]) -> tuple[str, str]:
     if not isinstance(device, str) or not device.strip() or device.strip().lower() == "auto":
         accelerator = resolve_accelerator("auto", allowed=allowed)
-        return _device_for_accelerator(accelerator), accelerator
-
+        return accelerator, accelerator
     accelerator = _accelerator_for_device(device)
-    selected = resolve_accelerator(accelerator, allowed=allowed)
-    return device, selected
+    return device, resolve_accelerator(accelerator, allowed=allowed)
 
 
 def _accelerator_for_device(device: str) -> str:
@@ -579,16 +558,9 @@ def _accelerator_for_device(device: str) -> str:
     raise ValueError(msg)
 
 
-def _device_for_accelerator(accelerator: str) -> str:
-    return accelerator
-
-
 def _settings_device(flattened: Mapping[str, object]) -> str | None:
     device = flattened.get("policy.device")
     return device if isinstance(device, str) and device.strip() else None
-
-
-_CLI_OPTIONS = ("--policy.device", "--policy.type", "--policy.path", "--config_path")
 
 
 def _cli_options(arguments: Sequence[str]) -> dict[str, str]:
@@ -613,104 +585,13 @@ def _cli_options(arguments: Sequence[str]) -> dict[str, str]:
     return found
 
 
-def _asks_for_help(arguments: Sequence[str]) -> bool:
-    return any(argument in {"-h", "--help"} for argument in arguments)
-
-
-def _device_from_cli(arguments: Sequence[str]) -> str | None:
-    options = _cli_options(arguments)
+def _device_from_cli(options: Mapping[str, str]) -> str | None:
     configured_device = options.get("--policy.device")
     if configured_device is not None:
         return configured_device
     return _device_from_config(options.get("--policy.path"), policy_config=True) or _device_from_config(
         options.get("--config_path"),
     )
-
-
-def _policy_type_from_cli(arguments: Sequence[str]) -> str | None:
-    """Find the native policy type a ``lerobot-train`` command line will train.
-
-    Precedence follows LeRobot's ``TrainPipelineConfig._resolve_pretrained_from_cli()``:
-    ``--policy.path`` (local or on the Hugging Face Hub) overwrites ``self.policy`` from its
-    ``config.json``, then ``--policy.type``, then ``--config_path``.
-
-    Returns:
-        The policy type, or ``None`` when the command line does not determine it.
-    """
-    options = _cli_options(arguments)
-    policy_path = options.get("--policy.path")
-    if policy_path:
-        return _policy_type_from_config(policy_path, policy_config=True) or _hub_policy_type(policy_path)
-    policy_type = options.get("--policy.type")
-    if policy_type:
-        return policy_type
-    return _policy_type_from_config(options.get("--config_path"))
-
-
-def _settings_policy_type(flattened: Mapping[str, object]) -> str | None:
-    """Find the policy type in flattened settings, with the same precedence as the native CLI.
-
-    Returns:
-        The policy type, or ``None`` when the settings do not determine it.
-    """
-    path = flattened.get("policy.path")
-    if isinstance(path, str) and path.strip():
-        return _policy_type_from_config(path, policy_config=True) or _hub_policy_type(path)
-    policy_type = flattened.get("policy.type")
-    if isinstance(policy_type, str) and policy_type.strip():
-        return policy_type.strip()
-    config_path = flattened.get("config_path")
-    return _policy_type_from_config(config_path) if isinstance(config_path, str) and config_path.strip() else None
-
-
-def _policy_type_from_config(config_path: str | None, *, policy_config: bool = False) -> str | None:
-    """Read the policy type from a local policy ``config.json`` or a training config.
-
-    Returns:
-        The policy type, or ``None`` when *config_path* is not a readable local config.
-    """
-    if config_path is None:
-        return None
-    path = Path(config_path).expanduser()
-    if path.is_dir():
-        names = ("config.json", "train_config.json") if policy_config else ("train_config.json", "config.json")
-        candidates = tuple(path / name for name in names)
-    elif path.is_file():
-        candidates = (path,)
-    else:
-        return None
-    for candidate in candidates:
-        data = _load_native_config(candidate)
-        if not isinstance(data, Mapping):
-            continue
-        policy = data.get("policy")
-        policy_type = policy.get("type") if isinstance(policy, Mapping) else data.get("type")
-        if isinstance(policy_type, str) and policy_type.strip():
-            return policy_type.strip()
-    return None
-
-
-def _hub_policy_type(repo_id: str) -> str | None:
-    """Read the policy type from a Hugging Face Hub checkpoint's ``config.json``.
-
-    Returns:
-        The policy type, or ``None`` when *repo_id* is not a Hub id or its config cannot be read.
-        The engine then falls back to its default environment.
-    """
-    if _HUB_REPO_RE.fullmatch(repo_id) is None:
-        return None
-    try:
-        from huggingface_hub import hf_hub_download  # ruff: ignore[import-outside-top-level]
-
-        config_file = hf_hub_download(repo_id, "config.json")  # nosec B615  # Reads metadata only; the worker loads the model.
-    except Exception as exc:  # ruff: ignore[blind-except]  # Any download failure only means the default environment.
-        logger.warning(
-            "Could not read the policy type of %s (%s); using the default LeRobot environment.",
-            repo_id,
-            exc,
-        )
-        return None
-    return _policy_type_from_config(config_file, policy_config=True)
 
 
 def _device_from_config(config_path: str | None, *, policy_config: bool = False) -> str | None:
@@ -747,7 +628,7 @@ def _load_native_config(path: Path) -> object:
         return None
     if path.suffix.lower() in {".yaml", ".yml"}:
         try:
-            import yaml  # noqa: PLC0415  # LeRobot accepts YAML native configs.
+            import yaml  # ruff: ignore[import-outside-top-level]  # LeRobot accepts YAML native configs.
         except ImportError:
             return None
         try:

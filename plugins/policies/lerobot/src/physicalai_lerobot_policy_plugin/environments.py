@@ -4,50 +4,28 @@
 """Isolated worker environment declarations for the LeRobot plugin.
 
 Uses only ``physicalai.isolate`` so Runtime-only installations (without
-``physicalai-train``) can still prepare and launch the Tier 2 export/ExecuTorch
+``physicalai-train``) can prepare and launch the Tier 2 export/ExecuTorch
 environment alongside Studio training and export jobs.
 """
 
 from __future__ import annotations
 
 from importlib import resources  # nosemgrep  # Python 3.10+ only.
-from typing import TYPE_CHECKING
 
 from physicalai.isolate import BundledProject, Environment, SyncProfile
-
-if TYPE_CHECKING:
-    from importlib.resources.abc import Traversable  # nosemgrep  # Python 3.10+ only.
 
 PLUGIN_DISTRIBUTION = "physicalai-lerobot-policy-plugin"
 PLUGIN_ROOT = resources.files(__package__)
 LEROBOT_EXPORT_UPSTREAM_REV = "4e618de14b4a22e87a18d93f8ffe79bfa6efd6bc"
 LEROBOT_EXPORT_UPSTREAM_REF = f"https://github.com/shoumikhin/lerobot@{LEROBOT_EXPORT_UPSTREAM_REV}"
 
+WORKER_FILE = PLUGIN_ROOT / "worker.py"
+OPENVINO_ENABLEMENT_DIR = PLUGIN_ROOT / "_enablements" / "openvino"
+
 _TRAINING_ACCELERATOR_EXTRAS = {"cpu": "cpu", "cuda": "cu132", "xpu": "xpu"}
 
-
-def default_project_resource() -> Traversable:
-    """Return the bundled stock LeRobot training project resource."""
-    return PLUGIN_ROOT / "envs" / "default"
-
-
-def export_project_resource() -> Traversable:
-    """Return the bundled unified LeRobot export project resource."""
-    return PLUGIN_ROOT / "envs" / "export"
-
-
-def openvino_enablement_resource() -> Traversable:
-    """Return the bundled temporary OpenVINO backend/runtime enablement directory."""
-    return PLUGIN_ROOT / "_enablements" / "openvino"
-
-
-def worker_resource() -> Traversable:
-    """Return the unified LeRobot worker module resource (train, export, and Tier 2 inference)."""
-    return PLUGIN_ROOT / "worker.py"
-
-
 DEFAULT_ENV = Environment(
-    source=BundledProject(default_project_resource()),
+    source=BundledProject(PLUGIN_ROOT / "envs" / "default"),
     profiles={accelerator: SyncProfile(extras=(extra,)) for accelerator, extra in _TRAINING_ACCELERATOR_EXTRAS.items()},
     name="default",
     owner="lerobot",
@@ -56,7 +34,7 @@ DEFAULT_ENV = Environment(
 )
 
 EXPORT_ENV = Environment(
-    source=BundledProject(export_project_resource()),
+    source=BundledProject(PLUGIN_ROOT / "envs" / "export"),
     profiles={"cpu": SyncProfile(extras=("cpu",))},
     name="export",
     owner="lerobot",
@@ -69,10 +47,8 @@ __all__ = [
     "EXPORT_ENV",
     "LEROBOT_EXPORT_UPSTREAM_REF",
     "LEROBOT_EXPORT_UPSTREAM_REV",
+    "OPENVINO_ENABLEMENT_DIR",
     "PLUGIN_DISTRIBUTION",
     "PLUGIN_ROOT",
-    "default_project_resource",
-    "export_project_resource",
-    "openvino_enablement_resource",
-    "worker_resource",
+    "WORKER_FILE",
 ]

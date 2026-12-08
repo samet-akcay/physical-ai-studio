@@ -6,20 +6,18 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from physicalai.engine import copy_files, staged_package
 
-from .policy_support import require_exportable_policy, require_supported_policy, validate_processor_configs
+from .policy_support import require_supported_policy, validate_processor_configs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from physicalai.engine import Run
 
-_POLICY_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _NATIVE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback"
 _BUNDLE_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.bundle_runtime.LeRobotBundleResetCallback"
 _ACTION_CHUNK_TRIMMER = "physicalai.inference.postprocessors.ActionChunkTrimmer"
@@ -87,7 +85,7 @@ def package_lerobot_bundle(
         FileNotFoundError: If *bundle_dir* does not contain ``export.json``.
         ValueError: If *bundle_dir* contains symlinks or overlaps with *output_dir*.
     """
-    validated_policy = require_exportable_policy(policy_name)
+    validated_policy = require_supported_policy(policy_name)
     resolved_bundle = Path(bundle_dir).expanduser().resolve(strict=True)
     if not resolved_bundle.is_dir() or not (resolved_bundle / "export.json").is_file():
         msg = f"LeRobot bundle is missing export.json: {resolved_bundle}"
@@ -195,13 +193,13 @@ def _policy_name(native_dir: Path) -> str:
                 msg = "LeRobot train_config.json field 'policy' must be an object or null."
                 raise ValueError(msg)
             if isinstance(policy, dict) and "type" in policy:
-                return _validate_policy_name(policy["type"])
+                return require_supported_policy(policy["type"])
 
     model_config = _read_json_object(native_dir / "config.json")
     if "type" not in model_config:
         msg = "LeRobot config.json is missing its 'type' field."
         raise ValueError(msg)
-    return _validate_policy_name(model_config["type"])
+    return require_supported_policy(model_config["type"])
 
 
 def _read_json_object(path: Path) -> dict[str, object]:
@@ -221,24 +219,6 @@ def _read_json_object(path: Path) -> dict[str, object]:
     if not isinstance(value, dict):
         msg = f"Expected a JSON object in {path.name}."
         raise TypeError(msg)
-    return value
-
-
-def _validate_policy_name(value: object) -> str:
-    """Validate a LeRobot policy type before using it as a directory name.
-
-    Args:
-        value: Untrusted config value for the policy type.
-
-    Returns:
-        Safe policy name.
-
-    Raises:
-        ValueError: If the value does not match the allowed name pattern.
-    """
-    if not isinstance(value, str) or _POLICY_NAME_RE.fullmatch(value) is None:
-        msg = f"LeRobot policy type must match [a-zA-Z0-9_-]{{1,64}}, got {value!r}."
-        raise ValueError(msg)
     return value
 
 

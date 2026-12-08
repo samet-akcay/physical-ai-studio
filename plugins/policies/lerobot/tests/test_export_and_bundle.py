@@ -37,7 +37,7 @@ from physicalai_lerobot_policy_plugin.bundle_runtime import (
 from physicalai_lerobot_policy_plugin.engine import LeRobotEngine, LeRobotExportOptions
 from physicalai_lerobot_policy_plugin.environments import EXPORT_ENV
 from physicalai_lerobot_policy_plugin.package import package_lerobot_bundle
-from physicalai_lerobot_policy_plugin.policy_support import require_exportable_policy
+from physicalai_lerobot_policy_plugin.policy_support import require_supported_policy
 
 
 def _write_ov_bundle(
@@ -160,13 +160,13 @@ def test_enablements_and_policy_name_validation(caplog: pytest.LogCaptureFixture
         assert set(caps.export_formats) == {"native", "openvino", "executorch_openvino"}
         assert set(caps.enablements) == {"openvino", "executorch-openvino"}
 
-    assert require_exportable_policy("xvla") == "xvla"
+    assert require_supported_policy("xvla") == "xvla"
     with caplog.at_level("WARNING"):
-        assert require_exportable_policy("groot") == "groot"
+        assert require_supported_policy("groot") == "groot"
     assert "unpinned remote code" in caplog.text
     for bad, match in [("", "Cannot determine"), ("../escape", "must match")]:
         with pytest.raises(ValueError, match=match):
-            require_exportable_policy(bad)
+            require_supported_policy(bad)
 
 
 def test_export_routing_options_kwargs_and_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -229,8 +229,8 @@ def test_export_routing_options_kwargs_and_errors(monkeypatch: pytest.MonkeyPatc
         )
 
 
-def test_tier3_openvino_adapter_history_carry_noise_and_parity_gate(tmp_path: Path) -> None:
-    adapter = LeRobotBundleAdapter(device="CPU")
+def test_tier3_openvino_adapter_history_carry_noise_reload_ov_config_and_parity_gate(tmp_path: Path) -> None:
+    adapter = LeRobotBundleAdapter(device="CPU", ov_config={"INFERENCE_PRECISION_HINT": "f32"})
     with pytest.raises(RuntimeError, match="not loaded"):
         adapter.predict({"state": np.zeros(3, dtype=np.float32)})
     bundle = _write_ov_bundle(tmp_path / "raw_basic", with_noise=True)
@@ -238,6 +238,15 @@ def test_tier3_openvino_adapter_history_carry_noise_and_parity_gate(tmp_path: Pa
     adapter.load(pkg / "act.lerobot-bundle")
     out = adapter.predict({"state": np.array([3.0, -1.0, 0.5], dtype=np.float32)})
     np.testing.assert_allclose(out["action"], np.array([[[6.0, -2.0, 1.0]]], dtype=np.float32), atol=1e-5)
+
+    # Reloading closes the previous executor cleanly rather than leaking it.
+    closed: list[bool] = []
+    first_executor = adapter._executor
+    assert first_executor is not None
+    orig_close = first_executor.close
+    first_executor.close = lambda: (closed.append(True), orig_close())  # type: ignore[method-assign]
+    adapter.load(pkg / "act.lerobot-bundle")
+    assert closed == [True]
     adapter.reset()
     adapter.close()
 
@@ -280,7 +289,7 @@ def test_tier3_openvino_adapter_history_carry_noise_and_parity_gate(tmp_path: Pa
     [
         ({"format_version": 99}, "format_version"),
         ({"runtime_imports": ["os"]}, "disallowed runtime_imports"),
-        ({"programs": {"model": {"file": "../escape.xml", "data": "model.bin"}}}, "outside the bundle folder"),
+        ({"programs": {"model": {"file": "../escape.xml", "data": "model.bin"}}}, "escapes"),
         ({"tolerance": -1.0}, "Invalid bundle tolerance"),
         ({"action_scale": [0.0, 1.0, 1.0]}, "Invalid bundle action_scale"),
     ],
@@ -439,7 +448,6 @@ def test_export_environment_provenance_checked_through_isolate() -> None:
     """Tier 2 provenance verifies environment records through ``isolate.require_environment``."""
     record = isolate.environment_record(EXPORT_ENV, "cpu")
     assert _resolve_export_environment({"environment": record}) == EXPORT_ENV.for_accelerator("cpu")
-    assert _resolve_export_environment({"worker_env_key": EXPORT_ENV.key("cpu")}) == EXPORT_ENV.for_accelerator("cpu")
     assert _resolve_export_environment({}) is EXPORT_ENV
 
     with pytest.raises(ValueError, match="does not match any declared environment profile"):
@@ -475,7 +483,7 @@ def test_isolated_bundle_executor_uses_isolate_worker_over_pai1(
     )
     from physicalai_lerobot_policy_plugin import environments as env_module
 
-    monkeypatch.setattr(env_module, "worker_resource", lambda: fake_worker)
+    monkeypatch.setattr(env_module, "WORKER_FILE", fake_worker)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
